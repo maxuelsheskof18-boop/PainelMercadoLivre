@@ -57,6 +57,7 @@
   .rk-mais { align-self: center; }
   .rk-aviso { border: 1px solid #fde68a; background: #fffbeb; color: #92400e; border-radius: 10px; padding: 8px 12px; font-size: 12.5px; }
   .rk-aviso.erro { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+  .rk-peq { font-size: 11.5px; color: var(--muted); font-weight: 400; margin-top: 2px; }
   .rk-sub { display: flex; gap: 10px 14px; flex-wrap: wrap; align-items: center; }
   .rk-vs { display: flex; align-items: center; gap: 6px; min-width: 190px; }
   .rk-vs .e, .rk-vs .d { flex: 1; display: flex; height: 9px; background: var(--bg); border-radius: 999px; overflow: hidden; }
@@ -109,6 +110,8 @@
     alBase: 60,
     alMin: 3,
     alFiltro: "todos", // todos | problema | ativo
+    esDias: 15,
+    esAlvo: 30,
   };
   const cache = new Map(); // url -> { em, dado }
   let alertasN = null;
@@ -192,6 +195,8 @@
     S.alDias = Number(ctx.lerPref("rk_alDias", "7")) || 7;
     S.alBase = Number(ctx.lerPref("rk_alBase", "60")) || 60;
     S.alMin = Number(ctx.lerPref("rk_alMin", "3")) || 3;
+    S.esDias = Number(ctx.lerPref("rk_esDias", "15")) || 15;
+    S.esAlvo = Number(ctx.lerPref("rk_esAlvo", "30")) || 30;
     if (!S.ref) S.ref = refPadrao(S.tipo);
   }
 
@@ -200,6 +205,7 @@
       ["ranking", "🏆 Ranking"],
       ["comparar", "⚖ Comparar"],
       ["alertas", "⚠ Sem vendas"],
+      ["estoque", "📦 Risco de estoque"],
     ];
     host.querySelector("#rk-abas").innerHTML = abas
       .map(([id, nome]) => `<button type="button" class="rk-aba ${S.aba === id ? "ativa" : ""}" data-rk-aba="${id}">${nome}${id === "alertas" && alertasN ? `<span class="rk-n">${alertasN}</span>` : ""}</button>`)
@@ -251,6 +257,7 @@
     desenharAbas();
     if (S.aba === "comparar") return desenharComparar();
     if (S.aba === "alertas") return desenharAlertas();
+    if (S.aba === "estoque") return desenharEstoque();
     return desenharRanking();
   }
   const corpo = () => host.querySelector("#rk-corpo");
@@ -421,6 +428,56 @@
       <div class="rk-cobertura">${textoCobertura(d.cobertura)}</div>`;
   }
 
+  // ----- Risco de estoque (vendas 30 dias x estoque do Tiny) -----
+  async function desenharEstoque(forcar = false) {
+    const url = `/api/ranking/estoque?${qs({ dias: S.esDias, alvo: S.esAlvo })}`;
+    corpo().innerHTML = `<div class="rk-filtros">
+        <div class="rk-ajuste">Avisar quando o estoque durar menos de <input class="rk-inp" type="number" min="1" max="180" value="${S.esDias}" data-rk-es="esDias"> dias · sugerir compra para
+          <input class="rk-inp" type="number" min="1" max="365" value="${S.esAlvo}" data-rk-es="esAlvo"> dias</div>
+        <button type="button" class="btn btn-ghost btn-sm" data-rk-recarregar-es>⟳ Atualizar</button>
+      </div><div id="rk-res">${cache.has(url) ? "" : carregandoHtml("Cruzando vendas com o estoque do Tiny…")}</div>`;
+    try {
+      const d = await buscar(url, { forcar, ttl: 60_000 });
+      const res = corpo()?.querySelector("#rk-res");
+      if (res && S.aba === "estoque") res.innerHTML = htmlEstoque(d);
+    } catch (err) {
+      const res = corpo()?.querySelector("#rk-res");
+      if (res) res.innerHTML = erroHtml(err);
+    }
+  }
+  function htmlEstoque(d) {
+    if (!d.configurado) return `<div class="rk-aviso">O Tiny não está ligado neste painel (faltam os tokens das contas no Render).</div>`;
+    const p = d.progresso || { total: 0, consultados: 0 };
+    const andamento =
+      p.consultados < p.total
+        ? `<div class="rk-aviso" style="margin-bottom:8px">⏳ Lendo o estoque do Tiny aos poucos: <b>${int(p.consultados)} de ${int(p.total)}</b> produtos vendidos nos últimos 30 dias. A lista abaixo ainda está incompleta.</div>`
+        : "";
+    const pausa = (d.pausas || []).length ? `<div class="rk-aviso" style="margin-bottom:8px">O Tiny pediu calma em: ${esc(d.pausas.map((x) => x.conta).join(", "))}. A leitura continua sozinha em alguns minutos.</div>` : "";
+    const linhas = (d.itens || [])
+      .map((i) => {
+        const cor = i.diasEstoque < 7 ? "#dc2626" : i.diasEstoque < 15 ? "#d97706" : "#ca8a04";
+        const onde = [i.ml ? `ML ${int(i.ml)}` : "", i.shopee ? `Shopee ${int(i.shopee)}` : ""].filter(Boolean).join(" · ");
+        const contas = (i.contas || []).map((c) => `${esc(c.conta)}: ${int(c.saldo)}${c.reservado ? ` (${int(c.reservado)} reservado)` : ""}`).join(" · ");
+        return `<tr>
+          <td><b>${esc(i.titulo)}</b><div class="rk-peq">SKU ${esc(i.sku)} · vendeu ${int(i.vendas30)} un. em 30 dias (${onde})</div></td>
+          <td class="d">${int(i.estoque)}<div class="rk-peq" title="Estoque do Tiny por conta">${contas}</div></td>
+          <td class="d">${String(i.mediaDia).replace(".", ",")}/dia</td>
+          <td class="d"><b style="color:${cor}">${String(i.diasEstoque).replace(".", ",")} dias</b></td>
+          <td class="d"><b>${int(i.comprar)}</b> un.</td></tr>`;
+      })
+      .join("");
+    const sem = (d.semTiny || []).length
+      ? `<details class="rk-aviso" style="margin-top:10px"><summary>${d.semTiny.length} produto(s) vendido(s) cujo SKU não foi encontrado no Tiny (ficaram fora da conta)</summary>${d.semTiny
+          .map((x) => `<div>${esc(x.sku)} · ${esc(x.titulo || "")} · ${int(x.vendas)} un.</div>`)
+          .join("")}</details>`
+      : "";
+    return `${andamento}${pausa}${
+      linhas
+        ? `<table class="rk-tabela"><thead><tr><th>Produto</th><th class="d">Estoque Tiny</th><th class="d">Vende</th><th class="d">Dura</th><th class="d">Comprar (p/ ${d.parametros.alvo} dias)</th></tr></thead><tbody>${linhas}</tbody></table>`
+        : `<div class="rk-vazio">Nenhum produto com estoque para menos de ${d.parametros.dias} dias${p.consultados < p.total ? " (até agora)" : ""}. ✓</div>`
+    }${sem}<div class="rk-cobertura">Estoque = saldo do Tiny somado nas contas (não é o estoque do anúncio nem do Full). Média = vendas Shopee + Mercado Livre dos últimos 30 dias ÷ 30.</div>`;
+  }
+
   // ----- Alertas -----
   async function desenharAlertas(forcar = false) {
     const url = `/api/ranking/alertas?${qs({ dias: S.alDias, base: S.alBase, min: S.alMin, canal: S.canal, status: 1 })}`;
@@ -477,6 +534,7 @@
             (i) => `<div class="rk-item">
               ${i.situacao ? `<span class="rk-st ${i.cor || "cinza"}" title="${esc(i.detalhe || "")}">${esc(i.situacao)}</span>` : '<span class="rk-st cinza">sem consulta</span>'}
               <span class="conta">${esc(i.conta || "")}</span>
+              ${i.situacao === "Indisponível" && i.detalhe ? `<span class="conta" title="Motivo informado pelo canal">(${esc(i.detalhe)})</span>` : ""}
               ${i.estoque != null ? `<span class="conta">estoque ${int(i.estoque)}</span>` : ""}
               ${i.link ? `<a href="${esc(i.link)}" target="_blank" rel="noopener">abrir anúncio ↗</a>` : ""}
               <button type="button" data-rk-copiar="${esc(i.produtoId)}" title="Copiar o ID do anúncio">copiar ID</button>
@@ -518,6 +576,7 @@
       return desenharRanking();
     }
     if (e.target.closest("[data-rk-recarregar]")) return desenharAlertas(true);
+    if (e.target.closest("[data-rk-recarregar-es]")) return desenharEstoque(true);
     const cp = e.target.closest("[data-rk-copiar]");
     if (cp) {
       navigator.clipboard?.writeText(cp.dataset.rkCopiar).catch(() => {});
@@ -538,6 +597,11 @@
     if (t.matches("[data-rk-dois]")) {
       S.soNosDois = t.checked;
       return desenhar();
+    }
+    if (t.matches("[data-rk-es]")) {
+      S[t.dataset.rkEs] = Math.max(1, Number(t.value) || 1);
+      ctx.salvarPref(`rk_${t.dataset.rkEs}`, String(S[t.dataset.rkEs]));
+      return desenharEstoque(true);
     }
     if (t.matches("[data-rk-al]")) {
       const v = Math.max(1, Number(t.value) || 1);
