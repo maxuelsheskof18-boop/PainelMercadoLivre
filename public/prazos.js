@@ -276,6 +276,10 @@
 
   // Cliques no corpo: escolher modalidade, trocar modo do detalhe.
   corpoEl.addEventListener("click", (ev) => {
+    if (ev.target.closest("[data-pdf-atrasados]")) {
+      pdfAtrasadosML();
+      return;
+    }
     const copiar = ev.target.closest("[data-copiar]");
     if (copiar) {
       copiarTexto(copiar.dataset.copiar, copiar);
@@ -838,7 +842,35 @@
   let faixaSel = null;
   const COR_MOD = { coleta: "var(--mod-coleta)", agencia: "var(--mod-agencia)", flex: "var(--mod-flex)" };
 
+  // PDF dos atrasados (30/11): pagina de impressao; o navegador salva como PDF.
+  let atrasadosParaPdf = [];
+  function pdfAtrasadosML() {
+    const lista = atrasadosParaPdf.slice().sort((a, b) => Date.parse(a.prazo || 0) - Date.parse(b.prazo || 0));
+    if (!lista.length) return;
+    const linhas = lista
+      .map((e, i) => {
+        const d = diasDeAtraso(e);
+        const produto = (e.itens || []).map((it) => `${it.qtd}× ${it.titulo}`).join("; ");
+        return `<tr><td>${i + 1}</td><td class="sn">${esc(e.venda)}</td><td>${esc(e.conta || "")}</td><td>${esc(NOME_MODALIDADE[e.modalidade] || "")}</td><td>${esc(fmtDiaHora(e.prazo))}</td><td>${d === 0 ? "hoje" : d + " d"}</td><td>${e.impresso ? "impressa" : "não impressa"}</td><td>${esc(produto)}</td></tr>`;
+      })
+      .join("");
+    const quando = new Date().toLocaleString("pt-BR", { timeZone: TZ });
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Envios Mercado Livre atrasados</title>
+<style>body{font:12px Arial,sans-serif;margin:18px;color:#111}h1{font-size:17px;margin:0 0 4px}p{margin:0 0 10px;color:#555}
+table{border-collapse:collapse;width:100%}th,td{border:1px solid #bbb;padding:4px 6px;text-align:left;vertical-align:top}
+th{background:#eee}.sn{font-family:Consolas,monospace;font-weight:700;white-space:nowrap}tr{page-break-inside:avoid}</style></head><body>
+<h1>Envios Mercado Livre atrasados — ${lista.length} pedido${lista.length > 1 ? "s" : ""}</h1><p>Gerado em ${esc(quando)}</p>
+<table><thead><tr><th>#</th><th>Venda</th><th>Conta</th><th>Modalidade</th><th>Venceu em</th><th>Atraso</th><th>Etiqueta</th><th>Produtos</th></tr></thead><tbody>${linhas}</tbody></table>
+<script>window.onload=()=>setTimeout(()=>window.print(),300)<\/script></body></html>`;
+    const w = window.open("", "_blank");
+    if (!w) return alert("O navegador bloqueou a janela. Permita pop-ups para este site e clique de novo.");
+    w.document.open();
+    w.document.write(html);
+    w.document.close();
+  }
+
   function renderAtrasados(lista) {
+    atrasadosParaPdf = lista;
     if (!lista.length) {
       return `<div class="pz-vazio-bonito"><b>Nenhum envio atrasado</b><span>Tudo o que venceu já foi despachado. ✓</span></div>`;
     }
@@ -860,6 +892,7 @@
       valor: (e) => `<b>${fmtDiaHora(e.prazo)}</b><small>${idadeTexto(e)} · ${e.impresso ? "etiqueta impressa" : "não impresso"}</small>`,
     };
     return `
+      <div style="margin:0 0 10px"><button type="button" data-pdf-atrasados style="border:1px solid #ca8a04;background:#fff;color:#92400e;border-radius:8px;padding:6px 12px;font-weight:700;cursor:pointer">📄 Gerar PDF dos atrasados (${lista.length})</button></div>
       ${graficoEnvelhecimento(lista)}
       <div class="pz-cards pz-cards-4">${faixas.map(cardFaixa).join("")}</div>
       ${renderDetalhe({
