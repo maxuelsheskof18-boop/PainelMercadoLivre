@@ -2321,6 +2321,20 @@ th{background:#eee}.sn{font-family:Consolas,monospace;font-weight:700;white-spac
   }
 
   const hhmm = (ms) => new Date(ms).toLocaleTimeString("pt-BR", { timeZone: TZ, hour: "2-digit", minute: "2-digit" });
+  // O que o painel leu do Tiny (conferir TikTok/Amazon quando o numero nao bate).
+  function diagTiny() {
+    const contas = Object.entries(prazos?.tiny?.contas || {}).filter(([, i]) => i?.diag);
+    if (!contas.length) return "";
+    const linhas = contas
+      .map(([n, i]) => {
+        const d = i.diag;
+        const formas = Object.entries(d.formas || {}).map(([f, q]) => `${esc(f)}: ${q}`).join(" · ") || "nenhuma forma de envio";
+        return `<div><b>${esc(n)}</b>: leu ${d.lidas} separações (ontem e hoje) · sem nº do pedido: ${d.semNumero} · sem forma de envio: ${d.semForma} · cancelados: ${d.cancelado} · formas: ${formas}</div>`;
+      })
+      .join("");
+    return `<details class="pd-eq-det" style="margin-top:6px"><summary>Conferir leitura do Tiny</summary>${linhas}</details>`;
+  }
+
   function htmlEquipes() {
     const agora = Date.now();
     const lista = verEquipe === "todas" ? EQUIPES : EQUIPES.filter((e) => e.id === verEquipe);
@@ -2427,6 +2441,7 @@ th{background:#eee}.sn{font-family:Consolas,monospace;font-weight:700;white-spac
           ${tabelaCanais}
           ${catsDaEquipe(eq).length ? `<div class="eq-remessas"><div class="eq-sub">Remessas (por horário da venda)</div>${htmlRemessas(eq)}</div>` : ""}
           ${c.antigos ? `<div class="pd-eq-det">+${c.antigos} atrasado(s) de dias anteriores fora da conta</div>` : ""}
+          ${eq.tiny ? diagTiny() : ""}
           ${c.primeiroLimite && c.falta && cfg.meta ? `<div class="pd-eq-det">Próximo limite da plataforma: <b>${hhmm(c.primeiroLimite)}</b></div>` : ""}
           <div class="pd-eq-cfg">
             <label>Terminar até <input type="time" value="${esc(cfg.meta || "")}" data-eq-cfg="${eq.id}" data-campo="meta" title="Vazio = usa o próximo limite da plataforma"></label>
