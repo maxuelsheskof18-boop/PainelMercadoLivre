@@ -1191,7 +1191,37 @@
   }
 
   // ---------- Atrasados: por idade ----------
+  // PDF dos atrasados: abre uma pagina de impressao (o navegador salva como PDF).
+  let atrasadosParaPdf = [];
+  function pdfAtrasados() {
+    const lista = atrasadosParaPdf;
+    if (!lista.length) return;
+    const h = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    const ordenada = lista.slice().sort((a, b) => (a.prazo || 0) - (b.prazo || 0));
+    const linhas = ordenada
+      .map((p, i) => {
+        const dias = p.prazo ? diasAtras(p.prazo) : null;
+        const prod = (p.itens || []).map((it) => `${it.qtd}× ${it.nome}${it.variacao ? " (" + it.variacao + ")" : ""}`).join("; ");
+        return `<tr><td>${i + 1}</td><td class="sn">${h(p.orderSn)}</td><td>${h(p.loja || "")}</td><td>${h(p.transportadora || "")}</td><td>${p.prazo ? h(dataHora(p.prazo)) : "—"}</td><td>${dias == null ? "—" : dias === 0 ? "hoje" : dias + " d"}</td><td>${h(prod)}</td></tr>`;
+      })
+      .join("");
+    const quando = new Date().toLocaleString("pt-BR", { timeZone: TZ });
+    const html = `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Pedidos Shopee atrasados</title>
+<style>body{font:12px Arial,sans-serif;margin:18px;color:#111}h1{font-size:17px;margin:0 0 4px}p{margin:0 0 10px;color:#555}
+table{border-collapse:collapse;width:100%}th,td{border:1px solid #bbb;padding:4px 6px;text-align:left;vertical-align:top}
+th{background:#eee}.sn{font-family:Consolas,monospace;font-weight:700;white-space:nowrap}tr{page-break-inside:avoid}</style></head><body>
+<h1>Pedidos Shopee atrasados — ${ordenada.length} pedido${ordenada.length > 1 ? "s" : ""}</h1><p>Gerado em ${h(quando)}</p>
+<table><thead><tr><th>#</th><th>Pedido</th><th>Loja</th><th>Transportadora</th><th>Venceu em</th><th>Atraso</th><th>Produtos</th></tr></thead><tbody>${linhas}</tbody></table>
+<script>window.onload=()=>setTimeout(()=>window.print(),300)<\/script></body></html>`;
+    const w = window.open("", "_blank");
+    if (!w) return alert("O navegador bloqueou a janela. Permita pop-ups para este site e clique de novo.");
+    w.document.open();
+    w.document.write(html);
+    w.document.close();
+  }
+
   function visaoAtrasados(lista) {
+    atrasadosParaPdf = lista;
     if (!lista.length) return '<p class="prazos-vazio grande">Nenhum pedido Shopee atrasado. ✓</p>';
     const faixas = [
       { nome: "Venceu hoje", f: (d) => d === 0, nota: "ainda dá para despachar hoje" },
@@ -1203,7 +1233,8 @@
       titulo: "Venceu",
       valor: (p) => (p.prazo ? `<b>${dataHora(p.prazo)}</b><small>${falta(p.prazo)}</small>` : "<b>—</b>"),
     };
-    return faixas
+    const botaoPdf = `<div style="margin:0 0 10px"><button type="button" data-sp-pdf-atrasados class="sp-btn-pdf" style="border:1px solid #ee4d2d;background:#fff;color:#c2410c;border-radius:8px;padding:6px 12px;font-weight:700;cursor:pointer">📄 Gerar PDF dos atrasados (${lista.length})</button></div>`;
+    return botaoPdf + faixas
       .map((f) => {
         const itens = lista.filter((p) => f.f(p.prazo ? diasAtras(p.prazo) : 99));
         if (!itens.length) return "";
@@ -1238,6 +1269,10 @@
         copiar.classList.add("ok");
         setTimeout(() => copiar.classList.remove("ok"), 1200);
       } catch {}
+      return;
+    }
+    if (ev.target.closest("[data-sp-pdf-atrasados]")) {
+      pdfAtrasados();
       return;
     }
     const alvo = ev.target.closest("[data-sp-visao],[data-sp-loja],[data-sp-modo],[data-sp-cat]");
