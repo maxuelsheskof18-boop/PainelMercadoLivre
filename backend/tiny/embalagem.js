@@ -232,12 +232,20 @@ async function coletarConta(c) {
   };
 
   // 1) Separacao do dia (e de ontem), TODAS as situacoes: TikTok/Amazon + embalados recentes.
+  // Diagnostico (30/11: TikTok mostrava 30 de 86): conta o que o Tiny devolve e por que algo fica de fora.
+  const diag = { lidas: 0, semNumero: 0, semForma: 0, cancelado: 0, formas: {} };
   let r1 = await lerPaginas(c, { dataInicial: dataBR(Date.now() - 864e5) }, MAX_PAGINAS, async (s) => {
     const num = String(s.numeroPedidoEcommerce || "").trim();
+    diag.lidas++;
+    if (!num) diag.semNumero++;
+    if (!(s.idFormaEnvio && s.idFormaEnvio !== "0")) diag.semForma++;
     if (!num) return;
     // TikTok / Amazon
     if (s.idFormaEnvio && s.idFormaEnvio !== "0") {
-      const canal = canalDaForma(await nomeForma(c, s));
+      const nomeF = await nomeForma(c, s);
+      diag.formas[nomeF || "(sem nome)"] = (diag.formas[nomeF || "(sem nome)"] || 0) + 1;
+      const canal = canalDaForma(nomeF);
+      if (canal && String(s.situacaoVenda) === CANCELADO) diag.cancelado++;
       if (canal && String(s.situacaoVenda) !== CANCELADO) {
         const antes = estado.mkt.get(num);
         const saiu = SAIU.has(String(s.situacaoVenda));
@@ -288,7 +296,7 @@ async function coletarConta(c) {
   }
   // Esquece TikTok/Amazon desta conta que sairam da janela da consulta.
   for (const [num, p] of estado.mkt) if (p.conta === c.nome && !vistosMkt.has(num)) estado.mkt.delete(num);
-  estado.contas[c.nome] = { ok: true, erro: null, total: vistos3.size, chamadas: contagem.chamadas, atualizadoEm: Date.now(), completoEm: varreduraCompletaEm.get(c.nome) || null };
+  estado.contas[c.nome] = { ok: true, erro: null, diag: { ...diag, paginasMax: MAX_PAGINAS }, total: vistos3.size, chamadas: contagem.chamadas, atualizadoEm: Date.now(), completoEm: varreduraCompletaEm.get(c.nome) || null };
 }
 
 // HISTORICO DE 15 DIAS (ideia do usuario, 19/11): o Tiny nao da a hora da
@@ -395,7 +403,7 @@ function resumo() {
     contas: Object.fromEntries(
       Object.entries(estado.contas).map(([n, i]) => [
         n,
-        { ok: i.ok, erro: i.erro, total: i.total, chamadas: i.chamadas, embaladosHoje: embaladosHoje(n) },
+        { ok: i.ok, erro: i.erro, total: i.total, chamadas: i.chamadas, embaladosHoje: embaladosHoje(n), diag: i.diag || null },
       ])
     ),
   };
