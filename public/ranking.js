@@ -455,15 +455,19 @@
     const pausa = (d.pausas || []).length ? `<div class="rk-aviso" style="margin-bottom:8px">O Tiny pediu calma em: ${esc(d.pausas.map((x) => x.conta).join(", "))}. A leitura continua sozinha em alguns minutos.</div>` : "";
     const linhas = (d.itens || [])
       .map((i) => {
-        const cor = i.diasEstoque < 7 ? "#dc2626" : i.diasEstoque < 15 ? "#d97706" : "#ca8a04";
+        const cor = i.diasEstoque == null ? "#6b7280" : i.diasEstoque < 7 ? "#dc2626" : i.diasEstoque < 15 ? "#d97706" : "#ca8a04";
+        const quando = (ms) => (ms ? new Date(ms).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "");
+        const selo = i.apontado
+          ? `<span class="rk-st laranja" title="A equipe apertou 'Estoque baixo' no app de separação">📉 apontado na separação${i.apontado.por ? ` por ${esc(i.apontado.por)}` : ""}${i.apontado.em ? `, ${quando(i.apontado.em)}` : ""}</span> `
+          : "";
         const onde = [i.ml ? `ML ${int(i.ml)}` : "", i.shopee ? `Shopee ${int(i.shopee)}` : ""].filter(Boolean).join(" · ");
         const contas = (i.contas || []).map((c) => `${esc(c.conta)}: ${int(c.saldo)}${c.reservado ? ` (${int(c.reservado)} reservado)` : ""}`).join(" · ");
         return `<tr>
-          <td><b>${esc(i.titulo)}</b><div class="rk-peq">SKU ${esc(i.sku)} · vendeu ${int(i.vendas30)} un. em 30 dias (${onde})</div></td>
-          <td class="d">${int(i.estoque)}<div class="rk-peq" title="Estoque do Tiny por conta">${contas}</div></td>
+          <td>${selo}<b>${esc(i.titulo)}</b><div class="rk-peq">SKU ${esc(i.sku)} · vendeu ${int(i.vendas30)} un. em 30 dias (${onde})</div></td>
+          <td class="d">${i.estoque == null ? "—" : int(i.estoque)}<div class="rk-peq" title="Estoque do Tiny por conta">${contas || (i.soApontado ? "sem leitura do Tiny ainda" : "")}</div></td>
           <td class="d">${String(i.mediaDia).replace(".", ",")}/dia</td>
-          <td class="d"><b style="color:${cor}">${String(i.diasEstoque).replace(".", ",")} dias</b></td>
-          <td class="d"><b>${int(i.comprar)}</b> un.</td></tr>`;
+          <td class="d"><b style="color:${cor}">${i.diasEstoque == null ? "—" : String(i.diasEstoque).replace(".", ",") + " dias"}</b></td>
+          <td class="d">${i.comprar == null ? "—" : `<b>${int(i.comprar)}</b> un.`}</td></tr>`;
       })
       .join("");
     const sem = (d.semTiny || []).length
@@ -471,7 +475,17 @@
           .map((x) => `<div>${esc(x.sku)} · ${esc(x.titulo || "")} · ${int(x.vendas)} un.</div>`)
           .join("")}</details>`
       : "";
-    return `${andamento}${pausa}${
+    const sp = d.separacao || {};
+    const avisoSep = !sp.ok
+      ? `<div class="rk-aviso" style="margin-bottom:8px">Não deu para ler os avisos do app de separação agora (${esc(sp.erro || "sem resposta")}). A lista abaixo usa só o Tiny.</div>`
+      : sp.apontados
+        ? `<div class="rk-aviso" style="margin-bottom:8px">📉 <b>${sp.apontados} produto${sp.apontados > 1 ? "s" : ""} apontado${sp.apontados > 1 ? "s" : ""} pela equipe como estoque baixo</b> no app de separação (entram na lista mesmo se o Tiny mostrar estoque).${
+            (sp.semVenda || []).length
+              ? `<details style="margin-top:4px"><summary>${sp.semVenda.length} sem venda nos últimos 30 dias ou com SKU diferente do painel</summary>${sp.semVenda.map((x) => `<div>${esc(x.sku)} · ${esc(x.descricao)}${x.por ? ` · ${esc(x.por)}` : ""}</div>`).join("")}</details>`
+              : ""
+          }</div>`
+        : "";
+    return `${avisoSep}${andamento}${pausa}${
       linhas
         ? `<table class="rk-tabela"><thead><tr><th>Produto</th><th class="d">Estoque Tiny</th><th class="d">Vende</th><th class="d">Dura</th><th class="d">Comprar (p/ ${d.parametros.alvo} dias)</th></tr></thead><tbody>${linhas}</tbody></table>`
         : `<div class="rk-vazio">Nenhum produto com estoque para menos de ${d.parametros.dias} dias${p.consultados < p.total ? " (até agora)" : ""}. ✓</div>`
