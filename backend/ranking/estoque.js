@@ -13,6 +13,7 @@
 
 const db = require("../db");
 const tiny = require("../tiny/embalagem");
+const separacao = require("./separacao");
 
 const REFRESH_MS = 6 * 3600e3; // SKU achado: confere de novo depois de 6 h
 const NAO_ACHADO_MS = 24 * 3600e3; // SKU que o Tiny nao tem: tenta de novo em 24 h
@@ -158,8 +159,49 @@ async function risco({ dias = 15, alvo = 30 } = {}) {
       contas: achados.map((l) => ({ conta: l.conta, saldo: num(l.saldo), reservado: num(l.reservado) })),
     });
   }
-  itens.sort((a, b) => a.diasEstoque - b.diasEstoque || b.vendas30 - a.vendas30);
+  // Avisos "Estoque baixo" da equipe de separacao (ver separacao.js).
+  const ap = await separacao.apontados();
+  const nSku = separacao.norm;
+  const porChave = new Map(itens.map((i) => [nSku(i.sku), i]));
+  const vendidos = new Map(skus.map((s) => [nSku(s.sku), s]));
+  const apontadosSemVenda = [];
+  for (const a of ap.itens) {
+    const chaves = [a.sku, ...a.alternativos];
+    const marca = { por: a.por, em: a.em };
+    const jaNaLista = chaves.map((c) => porChave.get(c)).find(Boolean);
+    if (jaNaLista) {
+      jaNaLista.apontado = marca;
+      continue;
+    }
+    const venda = chaves.map((c) => vendidos.get(c)).find(Boolean);
+    if (!venda) {
+      apontadosSemVenda.push({ sku: a.sku, descricao: a.descricao, ...marca });
+      continue;
+    }
+    // Apontado pela equipe, mesmo com estoque aparente no Tiny (ou sem Tiny): entra na lista.
+    const linhas = (porSku.get(venda.sku) || []).filter((l) => l.achado);
+    const estoque = linhas.reduce((t, l) => t + num(l.saldo), 0);
+    const media = venda.vendas / 30;
+    const novo = {
+      sku: venda.sku,
+      titulo: venda.titulo || venda.sku,
+      vendas30: venda.vendas,
+      ml: venda.ml || 0,
+      shopee: venda.shopee || 0,
+      mediaDia: Math.round(media * 100) / 100,
+      estoque: linhas.length ? Math.round(estoque * 100) / 100 : null,
+      diasEstoque: linhas.length && media > 0 ? Math.round((estoque / media) * 10) / 10 : null,
+      comprar: linhas.length ? Math.max(0, Math.ceil(media * A - estoque)) : null,
+      contas: linhas.map((l) => ({ conta: l.conta, saldo: num(l.saldo), reservado: num(l.reservado) })),
+      apontado: marca,
+      soApontado: true,
+    };
+    itens.push(novo);
+    porChave.set(nSku(novo.sku), novo);
+  }
+  itens.sort((a, b) => (b.apontado ? 1 : 0) - (a.apontado ? 1 : 0) || (a.diasEstoque ?? 1e9) - (b.diasEstoque ?? 1e9) || b.vendas30 - a.vendas30);
   return {
+    separacao: { ok: ap.ok, erro: ap.erro, apontados: ap.itens.length, semVenda: apontadosSemVenda.slice(0, 30) },
     parametros: { dias: D, alvo: A },
     configurado: tiny.configurado(),
     progresso: { total: skus.length, consultados },
