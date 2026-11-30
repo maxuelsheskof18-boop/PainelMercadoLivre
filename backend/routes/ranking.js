@@ -67,4 +67,13 @@ router.get("/api/ranking/alertas", requireLogin, async (req, res) => {
   }
 });
 
+// Risco de faltar estoque: vendas dos ultimos 30 dias x estoque do Tiny (por SKU).
+router.get("/api/ranking/estoque", requireLogin, async (req, res) => {
+  try {
+    res.json(await require("../ranking/estoque").risco(req.query));
+  } catch (err) {
+    erro(res, err);
+  }
+});
+
 module.exports = router;

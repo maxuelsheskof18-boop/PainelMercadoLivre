@@ -924,6 +924,7 @@ if (process.env.NODE_ENV !== "test") {
   pedidos.iniciar();
   require("../tiny/embalagem").iniciar();
   require("../ranking/coletor").iniciar();
+  require("../ranking/estoque").iniciar();
 }
 
 module.exports = router;

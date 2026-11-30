@@ -234,7 +234,7 @@ async function coletarConta(c) {
   // 1) Separacao do dia (e de ontem), TODAS as situacoes: TikTok/Amazon + embalados recentes.
   // Diagnostico (30/11: TikTok mostrava 30 de 86): conta o que o Tiny devolve e por que algo fica de fora.
   const diag = { lidas: 0, semNumero: 0, semForma: 0, cancelado: 0, formas: {} };
-  let r1 = await lerPaginas(c, { dataInicial: dataBR(Date.now() - 864e5) }, MAX_PAGINAS, async (s) => {
+  const tratarSep = async (s) => {
     const num = String(s.numeroPedidoEcommerce || "").trim();
     diag.lidas++;
     if (!num) diag.semNumero++;
@@ -268,8 +268,15 @@ async function coletarConta(c) {
       }
     }
     if (String(s.situacao) === "3") await registrarEmbalado(s, num);
-  }, contagem);
+  };
+  let r1 = await lerPaginas(c, { dataInicial: dataBR(Date.now() - 864e5) }, MAX_PAGINAS, tratarSep, contagem);
   if (r1.pausou) return;
+  // Separacoes que ainda esperam (1 = aguardando, 2 = em separacao) podem ser de
+  // dias atras (30/11: TikTok mostrava 30 de 86 porque so olhava ontem e hoje).
+  for (const sit of ["1", "2"]) {
+    const rp = await lerPaginas(c, { situacao: sit, dataInicial: dataBR(Date.now() - 30 * 864e5) }, 8, tratarSep, contagem);
+    if (rp.pausou) return;
+  }
 
   // 2) Embalados com nota mais antiga (janela de 3 dias a cada ciclo; 12 dias a cada 30 min).
   const r2 = await lerPaginas(
@@ -425,4 +432,4 @@ function mkt() {
   }));
 }
 
-module.exports = { iniciar, coletar, embalado, mkt, resumo, configurado };
+module.exports = { iniciar, coletar, embalado, mkt, resumo, configurado, contas, chamar, textoErros };

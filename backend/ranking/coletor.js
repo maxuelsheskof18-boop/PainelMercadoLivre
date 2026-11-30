@@ -219,6 +219,23 @@ async function gravarJanela(canal, contaId, conta, de, ate, linhas) {
   } finally {
     client.release();
   }
+  unificarSkus().catch((e) => console.error("[ranking] unificar SKUs:", e.message));
+}
+
+// 30/11: o mesmo anuncio aparecia como "sem vender ha 74 dias" porque as vendas
+// antigas tinham SKU e as recentes vinham sem (ou o contrario): viravam dois
+// produtos. Aqui toda venda sem SKU herda o SKU do MESMO anuncio+variacao.
+let ultimaUnificacao = 0;
+async function unificarSkus() {
+  if (Date.now() - ultimaUnificacao < 5 * 60 * 1000) return;
+  ultimaUnificacao = Date.now();
+  await db.query(
+    `UPDATE ranking_vendas r SET sku = m.sku
+       FROM (SELECT canal, conta_id, produto_id, variacao, max(sku) AS sku
+               FROM ranking_vendas WHERE COALESCE(sku, '') <> '' GROUP BY 1, 2, 3, 4) m
+      WHERE r.canal = m.canal AND r.conta_id = m.conta_id AND r.produto_id = m.produto_id
+        AND r.variacao = m.variacao AND COALESCE(r.sku, '') = ''`
+  );
 }
 
 async function coletarEGravar(canal, contaId, nome, de, ate) {

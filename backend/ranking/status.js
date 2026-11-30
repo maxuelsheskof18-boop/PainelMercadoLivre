@@ -20,7 +20,8 @@ async function idsPorStatus(contaId, status, subStatus) {
   for (let pagina = 0; pagina < 15; pagina++) {
     const q = new URLSearchParams({ status, limit: "100", offset: String(pagina * 100) });
     if (subStatus) q.set("sub_status", subStatus);
-    const r = await mlConta(contaId, `/users/${contaId}/items/search?${q.toString()}`);
+    // 403 aqui (app sem permissao nessa lista) nao pode pausar a coleta de vendas.
+    const r = await mlConta(contaId, `/users/${contaId}/items/search?${q.toString()}`, { semPausa403: true });
     for (const id of r.results || []) ids.add(String(id));
     const total = Number(r.paging?.total ?? 0);
     if (!(r.results || []).length || (pagina + 1) * 100 >= total) break;
@@ -43,7 +44,8 @@ async function listasML(contaId) {
     dados.ok = false;
     dados.erro = err.status ? `Mercado Livre respondeu ${err.status}` : err.message;
   }
-  cacheML.set(contaId, { em: Date.now(), dados });
+  // Falha: guarda so 5 min (erro passageiro nao deve esconder o status por 30 min).
+  cacheML.set(contaId, { em: dados.ok ? Date.now() : Date.now() - CACHE_MS + 5 * 60 * 1000, dados });
   return dados;
 }
 

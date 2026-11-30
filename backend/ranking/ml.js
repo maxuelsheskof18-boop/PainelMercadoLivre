@@ -70,7 +70,7 @@ function erroPausa(msg) {
   return err;
 }
 
-async function get(path, accessToken) {
+async function get(path, accessToken, opcoes = {}) {
   if (pausado()) throw erroPausa(`Mercado Livre em pausa de seguranca (${desligado() ? "desligado" : motivoPausa})`);
   const corte = Date.now() - 3600e3;
   while (chamadasNaHora.length && chamadasNaHora[0] < corte) chamadasNaHora.shift();
@@ -98,23 +98,23 @@ async function get(path, accessToken) {
     err.status = res.status;
     err.body = dados;
     if (res.status === 429) pausar(PAUSA_429_MS, "limite de requisicoes (429)");
-    else if (res.status === 403) pausar(PAUSA_403_MS, "acesso recusado (403)");
+    else if (res.status === 403 && !opcoes.semPausa403) pausar(PAUSA_403_MS, "acesso recusado (403)");
     throw err;
   }
   return dados;
 }
 
 // GET com o token da conta; se vier 401 (token vencido), renova e repete UMA vez.
-async function mlConta(contaId, path) {
+async function mlConta(contaId, path, opcoes = {}) {
   // Desligado/em pausa: nem renova token (isso tambem seria uma chamada ao ML).
   if (pausado()) throw erroPausa(`Mercado Livre em pausa de seguranca (${desligado() ? "desligado" : motivoPausa})`);
   let token = await getValidAccessToken(contaId);
   try {
-    return await get(path, token);
+    return await get(path, token, opcoes);
   } catch (err) {
     if (err?.status !== 401) throw err;
     token = await getValidAccessToken(contaId);
-    return get(path, token);
+    return get(path, token, opcoes);
   }
 }
 
