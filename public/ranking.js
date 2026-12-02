@@ -57,6 +57,20 @@
   .rk-mais { align-self: center; }
   .rk-aviso { border: 1px solid #fde68a; background: #fffbeb; color: #92400e; border-radius: 10px; padding: 8px 12px; font-size: 12.5px; }
   .rk-aviso.erro { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
+  .rk-clicavel { cursor: pointer; }
+  .rk-clicavel:hover { background: rgba(124,58,237,.05); }
+  .rk-seta-det { color: #7c3aed; display: inline-block; width: 12px; }
+  .rk-det > td { background: var(--bg-soft, rgba(0,0,0,.025)); padding: 10px 14px 14px; }
+  .rk-det-res { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 13px; margin-bottom: 10px; }
+  .rk-det-res small { color: var(--muted); }
+  .rk-graf { display: flex; align-items: flex-end; gap: 3px; height: 130px; padding-top: 14px; }
+  .rk-graf-sem { gap: 2px; }
+  .rk-col { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; }
+  .rk-col-area { flex: 1 1 auto; min-height: 0; width: 100%; display: flex; align-items: flex-end; justify-content: center; }
+  .rk-col-b { width: 100%; max-width: 26px; display: flex; flex-direction: column; border-radius: 3px 3px 0 0; overflow: hidden; min-height: 0; }
+  .rk-col-b i { display: block; width: 100%; }
+  .rk-col-n { font-size: 10px; color: var(--muted); margin-bottom: 2px; }
+  .rk-col-d { font-size: 9.5px; color: var(--muted); margin-top: 2px; }
   .rk-peq { font-size: 11.5px; color: var(--muted); font-weight: 400; margin-top: 2px; }
   .rk-sub { display: flex; gap: 10px 14px; flex-wrap: wrap; align-items: center; }
   .rk-vs { display: flex; align-items: center; gap: 6px; min-width: 190px; }
@@ -320,9 +334,9 @@
         const medalha = i.pos === 1 ? "🥇" : i.pos === 2 ? "🥈" : i.pos === 3 ? "🥉" : i.pos;
         const base = S.ordem === "valor" ? i.valor : i.qtd;
         const un = i.qtdShopee + i.qtdMl || 1;
-        return `<tr>
+        return `<tr class="rk-clicavel" data-rk-chave="${esc(i.chave)}" title="Clique para ver as vendas dia a dia">
           <td class="rk-pos ${i.pos <= 3 ? "top" : ""}">${medalha}</td>
-          <td class="rk-prod"><b title="${esc(i.titulo)}">${esc(i.titulo)}</b>${i.sku ? `<small>${esc(i.sku)}</small>` : ""}</td>
+          <td class="rk-prod"><b title="${esc(i.titulo)}"><span class="rk-seta-det">▸</span> ${esc(i.titulo)}</b>${i.sku ? `<small>${esc(i.sku)}</small>` : ""}</td>
           <td class="d rk-num">${int(i.qtd)}</td>
           <td class="d rk-num">${brl(i.valor)}</td>
           <td style="min-width:110px"><div class="rk-bar"><i style="width:${(100 * base) / maxQ}%"></i></div><small style="color:var(--muted);font-size:11px">${t.qtd ? ((100 * i.qtd) / t.qtd).toFixed(1).replace(".", ",") : 0}% das unidades</small></td>
@@ -426,6 +440,65 @@
     return `${semB}<div class="rk-aviso" style="background:#f5f3ff;border-color:#ddd6fe;color:#5b21b6"><b>A</b> = ${esc(d.a.rotulo)} (${dm(d.a.de)} a ${dm(d.a.ate)}) · <b>B</b> = ${esc(d.b.rotulo)} (${dm(d.b.de)} a ${dm(d.b.ate)}). Ordenado pela maior diferença.</div>
       <table class="rk-tabela"><thead><tr><th>Produto</th><th class="d">A</th><th class="d">B</th><th class="d">Dif.</th><th class="d">%</th><th>A (roxo) × B (cinza)</th><th class="d">R$ A / R$ B</th></tr></thead><tbody>${linhas}</tbody></table>
       <div class="rk-cobertura">${textoCobertura(d.cobertura)}</div>`;
+  }
+
+  // ----- Um produto dia a dia (clique na linha do ranking) -----
+  async function alternarProduto(tr) {
+    const prox = tr.nextElementSibling;
+    if (prox?.classList.contains("rk-det")) {
+      prox.remove();
+      tr.querySelector(".rk-seta-det")?.replaceChildren("▸");
+      return;
+    }
+    tr.querySelector(".rk-seta-det")?.replaceChildren("▾");
+    const cols = tr.children.length;
+    const det = document.createElement("tr");
+    det.className = "rk-det";
+    det.innerHTML = `<td colspan="${cols}"><div class="rk-det-corpo">${carregandoHtml("Abrindo as vendas dia a dia…")}</div></td>`;
+    tr.after(det);
+    try {
+      const d = await buscar(`/api/ranking/produto?${qs({ chave: tr.dataset.rkChave, tipo: S.tipo, ref: S.ref, canal: S.canal })}`, { ttl: 60_000 });
+      if (det.isConnected) det.querySelector(".rk-det-corpo").innerHTML = htmlProdutoDia(d);
+    } catch (err) {
+      if (det.isConnected) det.querySelector(".rk-det-corpo").innerHTML = erroHtml(err);
+    }
+  }
+  function htmlProdutoDia(d) {
+    const dm2 = (iso) => iso.slice(8, 10) + "/" + iso.slice(5, 7);
+    const dow = (iso) => ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"][new Date(iso + "T12:00:00-03:00").getDay()];
+    const semanal = d.dias.length > 62;
+    let barras = d.dias;
+    if (semanal) {
+      barras = [];
+      for (let i = 0; i < d.dias.length; i += 7) {
+        const g = d.dias.slice(i, i + 7);
+        barras.push({ dia: g[0].dia, fim: g[g.length - 1].dia, shopee: g.reduce((t, x) => t + x.shopee, 0), ml: g.reduce((t, x) => t + x.ml, 0) });
+      }
+    }
+    const max = Math.max(...barras.map((b) => b.shopee + b.ml), 1);
+    const mostraNum = barras.length <= 31;
+    const cols = barras
+      .map((b) => {
+        const t = b.shopee + b.ml;
+        const rot = semanal ? `semana de ${dm2(b.dia)} a ${dm2(b.fim)}` : `${dow(b.dia)} ${dm2(b.dia)}`;
+        return `<div class="rk-col" title="${esc(rot)}: ${int(t)} un. (Shopee ${int(b.shopee)} · ML ${int(b.ml)})">
+          ${mostraNum ? `<span class="rk-col-n">${t || ""}</span>` : ""}
+          <div class="rk-col-area"><div class="rk-col-b" style="height:${Math.max(t ? 3 : 0, (100 * t) / max)}%"><i class="rk-ml" style="height:${t ? (100 * b.ml) / t : 0}%"></i><i class="rk-sp" style="height:${t ? (100 * b.shopee) / t : 0}%"></i></div></div>
+          ${barras.length <= 31 ? `<span class="rk-col-d">${b.dia.slice(8, 10)}</span>` : ""}</div>`;
+      })
+      .join("");
+    const r = d.resumo;
+    const fmt = (n) => String(n).replace(".", ",");
+    const contas = (d.contas || []).map((c) => `${c.canal === "ml" ? "ML" : "Shopee"} · ${esc(c.conta)}: <b>${int(c.qtd)}</b>`).join(" &nbsp;|&nbsp; ");
+    return `<div class="rk-det-res">
+        <span><b>${fmt(r.mediaDia)}</b> un./dia <small>(média do período)</small></span>
+        <span><b>${fmt(r.mediaUltimos7)}</b> un./dia <small>(últimos 7 dias)</small></span>
+        <span>melhor dia: <b>${r.melhorDia?.dia ? `${dm2(r.melhorDia.dia)} · ${int(r.melhorDia.qtd)} un.` : "—"}</b></span>
+        <span>${r.diasSemVenda} dia(s) sem venda de ${r.diasNoPeriodo}</span>
+      </div>
+      <div class="rk-graf${semanal ? " rk-graf-sem" : ""}">${cols}</div>
+      <div class="rk-peq"><span style="color:#c2410c">■ Shopee</span> &nbsp; <span style="color:#a16207">■ Mercado Livre</span>${semanal ? " · cada barra = 1 semana" : ""}</div>
+      ${contas ? `<div class="rk-peq" style="margin-top:6px">Por conta: ${contas}</div>` : ""}`;
   }
 
   // ----- Risco de estoque (vendas 30 dias x estoque do Tiny) -----
@@ -585,6 +658,8 @@
       salvar();
       return desenhar();
     }
+    const linhaProd = e.target.closest("tr[data-rk-chave]");
+    if (linhaProd && !e.target.closest("a,button,input,select")) return alternarProduto(linhaProd);
     if (e.target.closest("[data-rk-mais]")) {
       S.limite = Math.min(S.limite + 100, 500);
       return desenharRanking();
