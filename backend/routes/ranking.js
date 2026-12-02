@@ -17,6 +17,14 @@ router.get("/api/ranking", requireLogin, async (req, res) => {
   }
 });
 
+router.get("/api/ranking/produto", requireLogin, async (req, res) => {
+  try {
+    res.json(await consultas.produtoDiario(req.query));
+  } catch (err) {
+    erro(res, err);
+  }
+});
+
 router.get("/api/ranking/comparar", requireLogin, async (req, res) => {
   try {
     res.json(await consultas.compararPeriodos(req.query));

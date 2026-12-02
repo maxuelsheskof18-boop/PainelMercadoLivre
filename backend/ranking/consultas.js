@@ -165,6 +165,60 @@ async function ranking({ tipo, ref, canal, ordem = "qtd", busca = "", limite = 1
   };
 }
 
+// ---------- um produto, dia a dia ----------
+// Mesmo periodo/canal do ranking; devolve TODOS os dias (os sem venda como 0).
+async function produtoDiario({ chave, tipo, ref, canal } = {}) {
+  if (!chave) throw new Error("chave do produto ausente");
+  const p = periodo({ tipo, ref });
+  const cn = canalOk(canal);
+  const params = [p.de, p.efetivoAte, String(chave)];
+  let filtroCanal = "";
+  if (cn) {
+    params.push(cn);
+    filtroCanal = ` AND canal = $4`;
+  }
+  const { rows } = await db.query(
+    `SELECT to_char(dia, 'YYYY-MM-DD') AS dia, canal, sum(qtd)::int AS qtd, sum(valor) AS valor, sum(pedidos)::int AS pedidos
+       FROM ranking_vendas
+      WHERE dia BETWEEN $1::date AND $2::date AND ${CHAVE} = $3${filtroCanal}
+      GROUP BY 1, 2`,
+    params
+  );
+  const { rows: contas } = await db.query(
+    `SELECT canal, COALESCE(conta, conta_id) AS conta, sum(qtd)::int AS qtd
+       FROM ranking_vendas
+      WHERE dia BETWEEN $1::date AND $2::date AND ${CHAVE} = $3${filtroCanal}
+      GROUP BY 1, 2 ORDER BY 3 DESC`,
+    params
+  );
+  const mapa = new Map();
+  for (const r of rows) {
+    const d = mapa.get(r.dia) || { dia: r.dia, shopee: 0, ml: 0, valor: 0, pedidos: 0 };
+    d[r.canal === "ml" ? "ml" : "shopee"] += r.qtd;
+    d.valor += num(r.valor);
+    d.pedidos += r.pedidos;
+    mapa.set(r.dia, d);
+  }
+  const dias = [];
+  for (let d = p.de; d <= p.efetivoAte; d = somaDia(d, 1)) dias.push(mapa.get(d) || { dia: d, shopee: 0, ml: 0, valor: 0, pedidos: 0 });
+  const total = dias.reduce((t, d) => t + d.shopee + d.ml, 0);
+  const ultimos7 = dias.slice(-7).reduce((t, d) => t + d.shopee + d.ml, 0);
+  const melhor = dias.reduce((m, d) => (d.shopee + d.ml > m.qtd ? { dia: d.dia, qtd: d.shopee + d.ml } : m), { dia: null, qtd: 0 });
+  return {
+    periodo: { de: p.de, ate: p.efetivoAte, rotulo: p.rotulo },
+    dias: dias.map((d) => ({ ...d, valor: Math.round(d.valor * 100) / 100 })),
+    resumo: {
+      total,
+      diasNoPeriodo: dias.length,
+      mediaDia: dias.length ? Math.round((total / dias.length) * 100) / 100 : 0,
+      mediaUltimos7: Math.round((ultimos7 / Math.min(7, dias.length || 1)) * 100) / 100,
+      diasSemVenda: dias.filter((d) => d.shopee + d.ml === 0).length,
+      melhorDia: melhor,
+    },
+    contas: contas.map((c) => ({ canal: c.canal, conta: c.conta, qtd: c.qtd })),
+  };
+}
+
 // ---------- comparar periodos (A x B) ----------
 async function compararPeriodos({ tipo, a, b, canal, ordem = "diferenca", busca = "", limite = 150 } = {}) {
   const pa = periodo({ tipo, ref: a });
@@ -295,4 +349,4 @@ async function cobertura() {
   };
 }
 
-module.exports = { ranking, compararPeriodos, alertas, cobertura, periodo, hojeSP };
+module.exports = { ranking, compararPeriodos, alertas, cobertura, periodo, hojeSP, produtoDiario };
