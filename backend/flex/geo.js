@@ -78,7 +78,10 @@ async function buscar(texto) {
         console.warn(`[flex] Nominatim recusou (${r.status}); seguindo pelo Photon.`);
       } else if (r.ok) {
         const j = await r.json();
-        if (j.length) return { lat: Number(j[0].lat), lng: Number(j[0].lon) };
+        if (j.length) {
+          // rotulo = nome do lugar achado (rua, bairro, cidade): a tela confere o bairro por ele
+          return { lat: Number(j[0].lat), lng: Number(j[0].lon), rotulo: String(j[0].display_name || "") };
+        }
         return null; // respondeu e nao achou: o Photon dificilmente acha
       }
     } catch {
@@ -96,7 +99,9 @@ async function buscar(texto) {
     if (!r.ok) return null;
     const j = await r.json();
     const c = j.features?.[0]?.geometry?.coordinates;
-    return c ? { lat: Number(c[1]), lng: Number(c[0]) } : null;
+    const pr = j.features?.[0]?.properties || {};
+    const rotulo = [pr.name, pr.street, pr.district, pr.suburb, pr.locality, pr.city].filter(Boolean).join(", ");
+    return c ? { lat: Number(c[1]), lng: Number(c[0]), rotulo } : null;
   } catch {
     return null;
   }
