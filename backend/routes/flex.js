@@ -25,6 +25,7 @@ const {
   salvarConfig,
 } = require("../flex/coleta");
 const { buscar, consultarCep } = require("../flex/geo");
+const { estadoErp, diagnosticar: diagnosticarErp } = require("../flex/erp");
 
 const router = express.Router();
 router.use(requireLogin);
@@ -216,6 +217,31 @@ router.get("/flex/porque", async (req, res) => {
   } catch (err) {
     console.error("[flex/porque]", err);
     res.status(500).json({ ok: false, erro: String(err?.message || err) });
+  }
+});
+
+/*  Pedidos do ERP (Tiny) para o mapa. So leitura; a atualizacao e
+    disparada por quem abre a tela (sem timer — a cota do Tiny e dividida
+    com outros sistemas). ?forcar=1 e o botao "Atualizar ERP". */
+router.get("/flex/erp", async (req, res) => {
+  try {
+    res.json(await estadoErp({ forcar: req.query.forcar === "1" }));
+  } catch (err) {
+    console.error("[flex/erp]", err);
+    res.status(500).json({ estado: "erro", mensagem: String(err?.message || err), pedidos: [] });
+  }
+});
+
+// Mostra o que o Tiny devolve para um numero de pedido e por que ele entra
+// (ou nao) no mapa. Ex.: /api/flex/erp/diagnostico?pedido=455545
+router.get("/flex/erp/diagnostico", async (req, res) => {
+  try {
+    const pedido = String(req.query.pedido || "").trim();
+    if (!pedido) return res.status(400).json({ erro: "Informe ?pedido=<numero do pedido no Tiny>" });
+    res.json(await diagnosticarErp(pedido));
+  } catch (err) {
+    console.error("[flex/erp/diagnostico]", err);
+    res.status(500).json({ erro: String(err?.message || err) });
   }
 });
 
