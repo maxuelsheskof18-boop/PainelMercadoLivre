@@ -600,6 +600,26 @@ async function corrigirPeloCep(partes) {
 
 /*  Devolve { ponto, partes }: as partes podem ter sido corrigidas pelo
     CEP, e e com elas que a parada e guardada. */
+/*  O "ponto do bairro" que o geocodificador gratuito devolve costuma ser um
+    estabelecimento qualquer com o nome do bairro: "Vila Sapopemba" voltou como
+    uma avenida em Agua Rasa, a 8 km da rua certa, e a conferencia por distancia
+    jogou fora o ponto CERTO da rua. O nome e mais confiavel que a distancia:
+    se o lugar achado diz o bairro do pedido (ou o do CEP), ele esta certo. */
+const BAIRRO_GENERICO = new Set([
+  "vila", "jardim", "jardins", "parque", "cidade", "conjunto", "residencial", "bairro", "centro",
+  "santa", "santo", "sao", "nova", "novo", "alto", "baixo", "chacara", "sitio", "loteamento",
+]);
+
+function bairroConfere(rotulo, ...bairros) {
+  const lugar = " " + semAcento(rotulo).replace(/[^a-z0-9]+/g, " ") + " ";
+  return bairros.some((b) =>
+    semAcento(b)
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 4 && !BAIRRO_GENERICO.has(t))
+      .some((t) => lugar.includes(" " + t + " "))
+  );
+}
+
 async function localizarComConferencia(texto, partes) {
   const p = await corrigirPeloCep(partes || partesDoEndereco(texto));
 
@@ -646,7 +666,8 @@ async function localizarComConferencia(texto, partes) {
     : null;
   if (bairro && !naCidade(bairro)) bairro = null; // homonimo em outra cidade
 
-  if (ponto && naCidade(ponto) && (!bairro || distKm(ponto, bairro) <= LIMITE_BAIRRO)) {
+  const confereNome = !!ponto && bairroConfere(ponto.rotulo, p.bairro, p.bairro_cep);
+  if (ponto && naCidade(ponto) && (confereNome || !bairro || distKm(ponto, bairro) <= LIMITE_BAIRRO)) {
     return { ponto: { ...ponto, aprox: false }, partes: p };
   }
   if (bairro) return { ponto: { ...bairro, aprox: true }, partes: p };
@@ -1053,10 +1074,11 @@ function coordenadasDoTexto(entrada) {
   let s = String(entrada || "").trim();
   try { s = decodeURIComponent(s); } catch { /* segue com o texto cru */ }
   const padroes = [
-    /@(-?\d+\.\d+),(-?\d+\.\d+)/,                       // .../@-23.55,-46.63,17z
-    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,                   // link de lugar
+    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,                   // o LUGAR do link
     /[?&](?:q|ll|query|destination)=(-?\d+\.\d+)[,\s+]+(-?\d+\.\d+)/,
-    /(-?\d{1,2}\.\d{3,})\s*[,; ]\s*(-?\d{1,3}\.\d{3,})/, // "-23.5505, -46.6333"
+    /^\s*(-?\d{1,2}\.\d{3,})\s*[,; ]\s*(-?\d{1,3}\.\d{3,})\s*$/, // so "-23.5505, -46.6333"
+    /@(-?\d+\.\d+),(-?\d+\.\d+)/,                       // centro da TELA (ultimo recurso)
+    /(-?\d{1,2}\.\d{3,})\s*[,; ]\s*(-?\d{1,3}\.\d{3,})/,
   ];
   for (const re of padroes) {
     const m = re.exec(s);
@@ -3019,7 +3041,9 @@ async function geocodificarErp(refazer = []) {
     for (const e of erpVisiveis()) {
       const ass = assinaturaErp(e);
       const atual = (estado.erpPontos || {})[e.chave];
-      if (atual && atual.ass === ass && !refazer.includes(e.chave)) continue;
+      // ponto aproximado de antes da conferencia por nome (ver === undefined) e refeito uma vez
+      const defasado = atual && atual.aprox && atual.ver !== 2;
+      if (atual && atual.ass === ass && !defasado && !refazer.includes(e.chave)) continue;
       if (!(e.endereco || {}).rua) continue;
 
       estado.erpStatus = `localizando ${e.cliente || "#" + e.numero}...`;
@@ -3031,8 +3055,8 @@ async function geocodificarErp(refazer = []) {
         achado = null;
       }
       estado.erpPontos[e.chave] = achado
-        ? { lat: achado.lat, lng: achado.lng, aprox: !!achado.aprox, ass }
-        : { falhou: true, ass };
+        ? { lat: achado.lat, lng: achado.lng, aprox: !!achado.aprox, ass, ver: achado.rotulo !== undefined ? 2 : 1 }
+        : { falhou: true, ass, ver: 2 };
       mudou = true;
       atualizarParadasErp();
     }
@@ -3127,7 +3151,7 @@ function desenharErp() {
           <span>${e.data_prevista ? "Previsto " + dataCurtaErp(e.data_prevista) + " · " : ""}#${escapar(e.numero)}
             ${q.texto ? `<span class="etiqueta ${q.classe}">${escapar(q.texto)}</span>` : ""}</span>
           <span>${escapar([a.rua && [a.rua, a.numero].filter(Boolean).join(", "), cidade].filter(Boolean).join(" — "))}</span>
-          ${aviso ? `<span class="erp-aviso">${escapar(aviso)}${pt && pt.falhou ? ` <a href="#" data-erp-tentar="${escapar(e.chave)}">tentar de novo</a>` : ""}</span>` : ""}
+          ${aviso ? `<span class="erp-aviso">${escapar(aviso)}${pt && (pt.falhou || pt.aprox) ? ` <a href="#" data-erp-tentar="${escapar(e.chave)}">${pt.falhou ? "tentar de novo" : "refazer localização"}</a>` : ""}</span>` : ""}
         </div>
         <button class="mini-btn" data-erp-ocultar="${escapar(e.chave)}" title="Não mostrar este pedido">&times;</button>
       </div>`;
@@ -3235,7 +3259,7 @@ async function iniciar() {
     if (rodando ? desdeALeitura > 2000 : desdeALeitura > 60000) atualizar(false);
     else if (!rodando) desenharStatus(); // mantem o "atualizado ha X" correndo
   }, 2000);
-  setInterval(() => { if (!estado.semSessao && !document.hidden) carregarErp(); }, 5 * 60000);
+  setInterval(() => { if (!estado.semSessao && !document.hidden) carregarErp(); }, 3 * 60000);
 }
 
 /*  Enquanto a coleta roda no servidor, a tela se atualiza sozinha a cada
