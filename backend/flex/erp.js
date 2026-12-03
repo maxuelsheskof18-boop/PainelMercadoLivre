@@ -1,0 +1,405 @@
+// Pedidos do ERP (Tiny) no mapa do Flex.
+//
+// O que entra: venda DIRETA (sem numero de pedido de marketplace) em
+// situacao de "ainda vai ser entregue" (aprovado / preparando envio /
+// faturado / pronto para envio). Pedido de ML, Shopee etc. ja vem pelas APIs
+// deles; aqui so entra o que nao tem outro caminho.
+//
+// So LEITURA, pela API v2 do Tiny, com os tokens que o painel ja tem
+// (TINY_CONTA_<n>_TOKEN, os mesmos da embalagem). Cuidado com a cota: o token
+// e dividido com bipagem, separacao e recompra, entao:
+//   - o espaco entre chamadas e o da embalagem (mesmo mapa por token);
+//   - NAO ha timer: so atualiza quando alguem abre a tela e o dado tem mais
+//     de ERP_TTL_MIN minutos (padrao 15) — e so no horario comercial;
+//   - "bloqueada/excedido" -> a conta pausa 15 min e guarda o que ja tinha;
+//   - o detalhe (endereco) de cada pedido e lido uma vez e guardado.
+//
+// Configuracao (tudo opcional):
+//   ERP_DIAS=5                 janela de leitura, em dias corridos
+//   ERP_SITUACOES=...          lista separada por virgula (padrao acima)
+//   ERP_MARCADORES=...         so pedidos com ALGUM destes marcadores (nome ou id)
+//   ERP_EXCLUIR_MARCADORES=... fora quem tiver algum destes (padrao: pickup, melhor envio)
+//   ERP_CONTAS=...             so estas contas Tiny (parte do nome)
+//   ERP_MAX_PAGINAS=25         teto de paginas da pesquisa por conta
+//   ERP_MAX_DETALHES=60        teto de pedidos abertos por atualizacao
+//   ERP_TTL_MIN=15
+
+const db = require("../db");
+const { classificarZona } = require("./zonas");
+const { contas: contasTiny, chamar, textoErros } = require("../tiny/embalagem");
+
+const PAUSA_LIMITE_MS = 15 * 60 * 1000;
+
+const semAcento = (s) =>
+  String(s || "")
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const lista = (valor, padrao) =>
+  String(valor ?? padrao ?? "")
+    .split(",")
+    .map((s) => semAcento(s))
+    .filter(Boolean);
+
+function configuracao() {
+  return {
+    dias: Math.min(Number(process.env.ERP_DIAS) || 5, 30),
+    situacoes: lista(process.env.ERP_SITUACOES, "aprovado,preparando envio,faturado,pronto para envio"),
+    marcadores: lista(process.env.ERP_MARCADORES, ""),
+    excluir: lista(process.env.ERP_EXCLUIR_MARCADORES, "pickup,melhor envio"),
+    contas: lista(process.env.ERP_CONTAS, ""),
+    maxPaginas: Number(process.env.ERP_MAX_PAGINAS) || 25,
+    maxDetalhes: Number(process.env.ERP_MAX_DETALHES) || 60,
+    ttlMs: Math.max(2, Number(process.env.ERP_TTL_MIN) || 15) * 60_000,
+  };
+}
+
+/* ---------------- armazenamento (mesma tabela da config do Flex) ---------------- */
+async function lerErp() {
+  const { rows } = await db.query("SELECT dados FROM flex_estado WHERE id = 'erp'");
+  return rows[0]?.dados || null;
+}
+async function gravarErp(dados) {
+  await db.query(
+    `INSERT INTO flex_estado (id, dados, atualizado_em) VALUES ('erp', $1, now())
+     ON CONFLICT (id) DO UPDATE SET dados = EXCLUDED.dados, atualizado_em = now()`,
+    [dados]
+  );
+}
+
+/* ---------------- leitura dos campos do Tiny ---------------- */
+const dataISO = (br) => {
+  const m = String(br || "").match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  return /^\d{4}-\d{2}-\d{2}/.test(String(br || "")) ? String(br).slice(0, 10) : "";
+};
+const dataBR = (ms) =>
+  new Date(ms).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+
+const texto = (v) => String(v ?? "").trim();
+const so = (v) => texto(v).replace(/[^\d]/g, "");
+
+// o Tiny devolve marcadores como [{ marcador: { id, descricao } }] (ou direto)
+function marcadoresDe(p) {
+  return []
+    .concat(p?.marcadores || [])
+    .map((m) => m?.marcador || m)
+    .map((m) => ({ id: texto(m?.id), nome: texto(m?.descricao || m?.nome) }))
+    .filter((m) => m.id || m.nome);
+}
+
+function combina(marcadores, termos) {
+  return marcadores.some((m) => {
+    const nome = semAcento(m.nome);
+    return termos.some((t) => t === m.id || (nome && nome.includes(t)));
+  });
+}
+
+/*  Endereco de entrega: o do campo "endereco_entrega" quando existe e esta
+    preenchido (e o que o Tiny usa quando difere do cadastro); senao o do
+    cliente. */
+function enderecoDe(p) {
+  const ent = p?.endereco_entrega || {};
+  const cli = p?.cliente || {};
+  const usa = texto(ent.endereco) ? ent : cli;
+  return {
+    rua: texto(usa.endereco),
+    numero: texto(usa.numero),
+    complemento: texto(usa.complemento),
+    bairro: texto(usa.bairro),
+    cep: so(usa.cep),
+    cidade: texto(usa.cidade),
+    uf: texto(usa.uf).toUpperCase(),
+    de_entrega: usa === ent,
+  };
+}
+
+function telefoneDe(p) {
+  const ent = p?.endereco_entrega || {};
+  const cli = p?.cliente || {};
+  return so(ent.fone || ent.telefone || cli.fone || cli.celular || "");
+}
+
+function resumir(conta, lido, detalhe) {
+  const d = detalhe || {};
+  const marcadores = marcadoresDe(d);
+  const endereco = enderecoDe(d);
+  return {
+    chave: `erp:${conta}:${lido.id}`,
+    conta,
+    id: texto(lido.id),
+    numero: texto(lido.numero),
+    cliente: texto(lido.nome || d.cliente?.nome || d.nome_cliente),
+    data_pedido: dataISO(lido.data_pedido || d.data_pedido),
+    data_prevista: dataISO(d.data_prevista || lido.data_prevista),
+    situacao: texto(lido.situacao || d.situacao),
+    valor: Number(lido.valor ?? d.total_pedido) || 0,
+    endereco,
+    // mesma regra de zona dos pedidos do ML (bairro/cidade); capital com bairro
+    // desconhecido volta "Sem zona" e a tela decide pelo ponto no mapa
+    zona: classificarZona({ cidade: endereco.cidade, bairro: endereco.bairro }),
+    telefone: telefoneDe(d),
+    obs: texto(d.obs),
+    obs_interna: texto(d.obs_interna),
+    pagamento: texto(d.forma_pagamento || d.meio_pagamento),
+    condicao: texto(d.condicao_pagamento),
+    frete: Number(d.valor_frete) || 0,
+    forma_envio: texto(d.forma_envio || d.forma_frete),
+    marcadores: marcadores.map((m) => m.nome || m.id),
+    _marcadores: marcadores,
+    // muda quando o Tiny muda o que importa: reabre o detalhe
+    assinatura: [lido.situacao, lido.data_prevista].map(texto).join("|"),
+  };
+}
+
+/* ---------------- atualizacao ---------------- */
+const pausadoAte = new Map(); // nome da conta -> ms
+let rodando = false;
+let ultimoErro = "";
+
+const limiteDaApi = (msg) => /bloquead|excedid|limite|muitas requisi/i.test(msg || "");
+
+async function lerContaTiny(c, cfg, anterior, relatorio) {
+  const hoje = Date.now();
+  const params = {
+    dataInicial: dataBR(hoje - cfg.dias * 86400000),
+    dataFinal: dataBR(hoje),
+  };
+
+  // 1. pesquisa: todas as paginas da janela (so lista; sem detalhe)
+  const candidatos = [];
+  let paginas = 1;
+  for (let pagina = 1; pagina <= Math.min(paginas, cfg.maxPaginas); pagina++) {
+    const r = await chamar(c.token, "pedidos.pesquisa.php", { ...params, pagina: String(pagina) });
+    relatorio.chamadas++;
+    if (r.status !== "OK") {
+      const msg = textoErros(r);
+      if (/n[aã]o retornou registros|nenhum registro/i.test(msg)) break;
+      if (limiteDaApi(msg)) {
+        pausadoAte.set(c.nome, Date.now() + PAUSA_LIMITE_MS);
+        throw new Error(`limite da API do Tiny — pausado 15 min (${msg})`);
+      }
+      throw new Error(msg || `status ${r.status}`);
+    }
+    paginas = Number(r.numero_paginas) || 1;
+    for (const item of r.pedidos || []) {
+      const p = item.pedido || item;
+      relatorio.lidos++;
+      if (texto(p.numero_ecommerce)) continue; // marketplace: vem pela API deles
+      if (!cfg.situacoes.includes(semAcento(p.situacao))) continue;
+      candidatos.push(p);
+    }
+  }
+  if (paginas > cfg.maxPaginas) relatorio.truncado = true;
+  relatorio.candidatos = candidatos.length;
+
+  // 2. detalhe (endereco etc.): so do que e novo ou mudou
+  const antes = new Map((anterior?.pedidos || []).map((p) => [p.chave, p]));
+  const resultado = [];
+  const ignorados = {}; // chave -> assinatura: aberto e descartado (ex.: Pickup), nao reabre
+  const ignAntes = anterior?.ignorados || {};
+  let abertos = 0;
+  for (const lido of candidatos) {
+    const chave = `erp:${c.nome}:${lido.id}`;
+    const assinatura = [lido.situacao, lido.data_prevista].map(texto).join("|");
+    if (ignAntes[chave] === assinatura) {
+      ignorados[chave] = assinatura;
+      continue;
+    }
+    let item = antes.get(chave);
+    const velho = !item || item.assinatura !== assinatura || !item.endereco;
+    if (velho) {
+      if (abertos >= cfg.maxDetalhes) {
+        relatorio.adiados = (relatorio.adiados || 0) + 1;
+        continue; // fica para a proxima atualizacao
+      }
+      const r = await chamar(c.token, "pedido.obter.php", { id: String(lido.id) });
+      relatorio.chamadas++;
+      abertos++;
+      if (r.status !== "OK") {
+        const msg = textoErros(r);
+        if (limiteDaApi(msg)) {
+          pausadoAte.set(c.nome, Date.now() + PAUSA_LIMITE_MS);
+          throw new Error(`limite da API do Tiny — pausado 15 min (${msg})`);
+        }
+        relatorio.falhas = (relatorio.falhas || 0) + 1;
+        continue;
+      }
+      item = resumir(c.nome, lido, r.pedido);
+    }
+    // marcadores: filtro por nome ou id, sobre o detalhe
+    const ms = item._marcadores || [];
+    if (
+      (cfg.marcadores.length && !combina(ms, cfg.marcadores)) ||
+      (cfg.excluir.length && combina(ms, cfg.excluir))
+    ) {
+      ignorados[chave] = assinatura;
+      continue;
+    }
+    resultado.push(item);
+  }
+  return { itens: resultado, ignorados };
+}
+
+async function atualizar() {
+  if (rodando) return;
+  const cfg = configuracao();
+  const contas = contasTiny().filter(
+    (c) => !cfg.contas.length || cfg.contas.some((t) => semAcento(c.nome).includes(t))
+  );
+  if (!contas.length) return;
+
+  rodando = true;
+  try {
+    const anterior = (await lerErp()) || {};
+    const novo = {
+      gerado_em: new Date().toISOString(),
+      janela_dias: cfg.dias,
+      pedidos: [],
+      ignorados: {},
+      contas: {},
+    };
+    for (const c of contas) {
+      const antes = {
+        pedidos: (anterior.pedidos || []).filter((p) => p.conta === c.nome),
+        ignorados: (anterior.ignorados || {})[c.nome] || {},
+      };
+      const relatorio = { chamadas: 0, lidos: 0 };
+      try {
+        if ((pausadoAte.get(c.nome) || 0) > Date.now()) {
+          throw new Error("pausado por limite da API do Tiny");
+        }
+        const { itens, ignorados } = await lerContaTiny(c, cfg, antes, relatorio);
+        novo.pedidos.push(...itens);
+        novo.ignorados[c.nome] = ignorados;
+        novo.contas[c.nome] = { ok: true, ...relatorio, total: itens.length };
+      } catch (err) {
+        // conta com problema: mantem o que ja tinha (nao some do mapa)
+        novo.pedidos.push(...antes.pedidos);
+        novo.ignorados[c.nome] = antes.ignorados;
+        novo.contas[c.nome] = {
+          ok: false,
+          ...relatorio,
+          erro: String(err?.message || err),
+          total: antes.pedidos.length,
+          mantido: true,
+        };
+        ultimoErro = String(err?.message || err);
+      }
+    }
+    // _marcadores e detalhe interno nao precisam ir para a tela, mas ficam
+    // guardados (o filtro de marcador usa); a rota limpa na saida.
+    await gravarErp(novo);
+  } catch (err) {
+    ultimoErro = String(err?.message || err);
+    console.error("[flex/erp]", err);
+  } finally {
+    rodando = false;
+  }
+}
+
+/* ---------------- saida para a tela ---------------- */
+function horarioComercial() {
+  const faixa = String(process.env.FLEX_HORARIO || "6-22");
+  const [ini, fim] = faixa.split("-").map((n) => Number(n.trim()));
+  if (!Number.isFinite(ini) || !Number.isFinite(fim)) return true;
+  const hora = Number(
+    new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo", hour: "numeric", hour12: false }).format(
+      new Date()
+    )
+  );
+  return hora >= ini && hora < fim;
+}
+
+function limpoParaTela(p) {
+  // eslint-disable-next-line no-unused-vars
+  const { _marcadores, assinatura, ...resto } = p;
+  return resto;
+}
+
+/*  Devolve o que esta guardado e, se esta velho, dispara a atualizacao em
+    segundo plano (a tela repete a leitura sozinha). `forcar` ignora o
+    horario e o TTL — e o botao "Atualizar ERP". */
+async function estadoErp({ forcar = false } = {}) {
+  const cfg = configuracao();
+  const configuradas = contasTiny();
+  if (!configuradas.length) {
+    return { estado: "nao_configurado", mensagem: "Nenhuma conta do Tiny configurada (TINY_CONTA_1_TOKEN...).", pedidos: [] };
+  }
+  const dados = (await lerErp()) || null;
+  const idade = dados?.gerado_em ? Date.now() - Date.parse(dados.gerado_em) : Infinity;
+  const velho = idade > cfg.ttlMs;
+  if (!rodando && (forcar || (velho && horarioComercial()))) {
+    atualizar().catch((err) => console.error("[flex/erp]", err));
+  }
+  return {
+    estado: rodando ? "atualizando" : dados ? "pronto" : "vazio",
+    gerado_em: dados?.gerado_em || null,
+    janela_dias: dados?.janela_dias || cfg.dias,
+    contas: dados?.contas || {},
+    erro: ultimoErro || undefined,
+    pedidos: (dados?.pedidos || []).map(limpoParaTela),
+  };
+}
+
+/*  Diagnostico: mostra, para um numero de pedido do Tiny, o que a API
+    devolve (com CPF/e-mail mascarados) e por que ele entra ou nao no mapa.
+    Existe para conferir o formato real dos dados sem adivinhar. */
+function mascarar(obj) {
+  return JSON.parse(
+    JSON.stringify(obj, (k, v) =>
+      /cpf|cnpj|email|e_mail|rg$|^ie$/i.test(k) && typeof v === "string" && v ? "***" : v
+    )
+  );
+}
+
+async function diagnosticar(numero) {
+  const cfg = configuracao();
+  const alvo = texto(numero);
+  const saida = { config: { ...cfg, ttlMs: undefined }, contas: [] };
+  for (const c of contasTiny()) {
+    const item = { conta: c.nome };
+    try {
+      const r = await chamar(c.token, "pedidos.pesquisa.php", { numero: alvo });
+      if (r.status !== "OK") {
+        item.pesquisa = textoErros(r) || `status ${r.status}`;
+        saida.contas.push(item);
+        continue;
+      }
+      const lido = (r.pedidos || []).map((x) => x.pedido || x)[0];
+      if (!lido) {
+        item.pesquisa = "nao encontrado";
+        saida.contas.push(item);
+        continue;
+      }
+      item.lista = mascarar(lido);
+      const d = await chamar(c.token, "pedido.obter.php", { id: String(lido.id) });
+      if (d.status !== "OK") {
+        item.detalhe = textoErros(d) || `status ${d.status}`;
+        saida.contas.push(item);
+        continue;
+      }
+      item.detalhe = mascarar(d.pedido);
+      const resumo = resumir(c.nome, lido, d.pedido);
+      const motivos = [];
+      if (texto(lido.numero_ecommerce)) motivos.push("tem numero de pedido de marketplace (vem pela API do canal)");
+      if (!cfg.situacoes.includes(semAcento(lido.situacao))) motivos.push(`situacao "${lido.situacao}" fora da lista`);
+      if (cfg.marcadores.length && !combina(resumo._marcadores, cfg.marcadores)) motivos.push("nao tem nenhum marcador exigido");
+      if (cfg.excluir.length && combina(resumo._marcadores, cfg.excluir)) motivos.push("tem marcador excluido");
+      if (!resumo.endereco.rua) motivos.push("sem endereco de entrega");
+      item.entra_no_mapa = motivos.length === 0;
+      item.motivos = motivos;
+      item.resumo = limpoParaTela(resumo);
+    } catch (err) {
+      item.erro = String(err?.message || err);
+    }
+    saida.contas.push(item);
+  }
+  return saida;
+}
+
+module.exports = { estadoErp, atualizar, diagnosticar, configuracao, resumir, enderecoDe, marcadoresDe };
