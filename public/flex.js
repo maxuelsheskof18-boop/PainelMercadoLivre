@@ -3067,6 +3067,7 @@ function resumoDasContasErp() {
   const avisos = [];
   for (const [nome, c] of contas) {
     if (c.avisoFiltro) avisos.push(`${nome}: ${c.avisoFiltro}`);
+    if (c.avisoMarcador) avisos.push(`${nome}: ${c.avisoMarcador}`);
     // linha de conferencia: quantos pedidos, como foram lidos e quais situacoes o Tiny devolveu
     if (c.ok !== false) avisos.push(`${nome}: ${c.total ?? 0} pedido(s) · lidos ${c.modo || "?"}${(c.situacoes || []).length ? " · situacao: " + c.situacoes.join(", ") : ""}`);
     if (c.ok === false) avisos.push(`${nome}: ${c.erro || "falhou"}${c.mantido ? " (mostrando o último que deu certo)" : ""}`);
