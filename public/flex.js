@@ -74,6 +74,8 @@ const estado = {
   erpPontos: {},
   erpOcultos: [],
   erpMostrar: true,
+  pinosManuais: {},
+  ajustando: null,
   erpStatus: "",
   cores: {},
   historico: null,
@@ -213,7 +215,7 @@ function filtrarRegistros() {
 }
 
 function recalcular() {
-  estado.paradas = [...montarParadas(filtrarRegistros()), ...paradasExtras(), ...paradasErp()];
+  estado.paradas = todasParadas();
   desenharExtras();
   desenharErp();
   estado.rotas = [];
@@ -493,6 +495,25 @@ function enderecoParaBusca(texto, partes) {
     .join(", ");
 }
 
+
+/*  Ajuste manual do pino. Fica guardado por CHAVE da parada — nos pedidos
+    do ML a chave e rua+CEP, entao o ajuste vale tambem para os pedidos
+    futuros do mesmo endereco, sem refazer nada. Nos do ERP a chave e o
+    pedido, e o ajuste se desfaz sozinho se o endereco mudar no Tiny. */
+function todasParadas() {
+  const base = [...montarParadas(filtrarRegistros()), ...paradasExtras(), ...paradasErp()];
+  const salvos = estado.pinosManuais || {};
+  for (const p of base) {
+    const o = salvos[p.chave];
+    if (!o || !Number.isFinite(o.lat) || !Number.isFinite(o.lng)) continue;
+    if (p.erp && o.ass && o.ass !== p.enderecoTexto) continue;
+    p.lat = o.lat;
+    p.lng = o.lng;
+    p.aprox = false;
+    p.ajustado = true;
+  }
+  return base;
+}
 
 function paradasExtras() {
   return (estado.extras || []).map((e) => ({
@@ -949,9 +970,28 @@ window.addEventListener("pointermove", e => {
   render();
 });
 
+let ultimoMovido = false;
 window.addEventListener("pointerup", () => {
   $("mapa").classList.remove("arrastando");
+  ultimoMovido = !!(arrastando && arrastando.movido);
   arrastando = null;
+});
+
+$("mapa").addEventListener("click", e => {
+  if (!estado.ajustando || ultimoMovido) return;
+  if (e.target.closest("button, a, input, #popup")) return;
+  const r = $("mapa").getBoundingClientRect();
+  const z = estado.zoom;
+  const esq = lng2x(estado.centro.lng, z) - r.width / 2;
+  const topo = lat2y(estado.centro.lat, z) - r.height / 2;
+  aplicarPino(estado.ajustando, {
+    lat: y2lat(topo + (e.clientY - r.top), z),
+    lng: x2lng(esq + (e.clientX - r.left), z),
+  });
+});
+
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape" && estado.ajustando) cancelarAjuste();
 });
 
 $("mapa").addEventListener("wheel", e => {
@@ -981,6 +1021,7 @@ $("mapa").addEventListener("wheel", e => {
 $("pins").addEventListener("click", e => {
   const pin = e.target.closest(".pin");
   if (!pin || !pin.dataset.chave) return;
+  if (estado.ajustando) return;
 
   // No modo manual o clique entra/sai da rota em vez de abrir a ficha —
   // a ordem dos cliques e a ordem de visita.
@@ -999,6 +1040,68 @@ $("pins").addEventListener("click", e => {
 $("btn-mais").onclick = () => { estado.zoom = Math.min(18, estado.zoom + 1); render(); };
 $("btn-menos").onclick = () => { estado.zoom = Math.max(8, estado.zoom - 1); render(); };
 $("btn-fit").onclick = enquadrar;
+
+/* =====================================================================
+   AJUSTE MANUAL DO PINO
+   Para rodovia (km), sitio, condominio e tudo o que o geocodificador
+   so acerta no bairro: o usuario marca o ponto certo (clicando no mapa
+   ou colando coordenadas / link do Google Maps) e o painel lembra.
+   ===================================================================== */
+const dentroDoBrasil = (lat, lng) => lat > -34 && lat < 6 && lng > -74 && lng < -34;
+
+function coordenadasDoTexto(entrada) {
+  let s = String(entrada || "").trim();
+  try { s = decodeURIComponent(s); } catch { /* segue com o texto cru */ }
+  const padroes = [
+    /@(-?\d+\.\d+),(-?\d+\.\d+)/,                       // .../@-23.55,-46.63,17z
+    /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,                   // link de lugar
+    /[?&](?:q|ll|query|destination)=(-?\d+\.\d+)[,\s+]+(-?\d+\.\d+)/,
+    /(-?\d{1,2}\.\d{3,})\s*[,; ]\s*(-?\d{1,3}\.\d{3,})/, // "-23.5505, -46.6333"
+  ];
+  for (const re of padroes) {
+    const m = re.exec(s);
+    if (!m) continue;
+    const lat = Number(m[1]), lng = Number(m[2]);
+    if (dentroDoBrasil(lat, lng)) return { lat, lng };
+  }
+  return null;
+}
+
+async function salvarPinosManuais() {
+  await pegarJson("/api/flex/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pinos_manuais: estado.pinosManuais }),
+  });
+}
+
+function cancelarAjuste() {
+  estado.ajustando = null;
+  $("mapa").classList.remove("ajustando");
+  const area = $("ajuste-area");
+  if (area) area.hidden = true;
+}
+
+async function aplicarPino(chave, ponto) {
+  const p = estado.paradas.find(x => x.chave === chave);
+  estado.pinosManuais[chave] = {
+    lat: Number(ponto.lat.toFixed(6)),
+    lng: Number(ponto.lng.toFixed(6)),
+    ass: p && p.erp ? p.enderecoTexto : "",
+  };
+  cancelarAjuste();
+  atualizarParadasErp();
+  irPara(chave);
+  await salvarPinosManuais();
+}
+
+async function desfazerPino(chave) {
+  delete estado.pinosManuais[chave];
+  cancelarAjuste();
+  atualizarParadasErp();
+  irPara(chave);
+  await salvarPinosManuais();
+}
 
 /* =====================================================================
    POPUP
@@ -1051,9 +1154,45 @@ function abrirPopup(p) {
          href="https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes">Waze</a>
       ${wa ? `<a class="botao-link secundario" target="_blank" rel="noreferrer"
          href="https://wa.me/${wa}">WhatsApp</a>` : ""}
+    </div>
+    <div class="ajuste">
+      <button type="button" id="btn-ajustar" class="discreto">Ajustar pino</button>
+      ${p.ajustado ? `<button type="button" id="btn-desajustar" class="discreto">Voltar ao automático</button> <span class="mini">ajustado à mão</span>` : ""}
+      <div id="ajuste-area" hidden>
+        <input id="ajuste-coord" type="text" placeholder="Cole coordenadas ou link do Google Maps">
+        <button type="button" id="btn-ajuste-aplicar">Aplicar</button>
+        <p class="mini" id="ajuste-msg"></p>
+      </div>
     </div>`;
   $("popup").hidden = false;
-  $("popup-fechar").onclick = () => { $("popup").hidden = true; };
+  $("popup-fechar").onclick = () => { cancelarAjuste(); $("popup").hidden = true; };
+  ligarAjusteNoPopup(p);
+}
+
+function ligarAjusteNoPopup(p) {
+  $("btn-ajustar").onclick = () => {
+    const abrindo = estado.ajustando !== p.chave;
+    cancelarAjuste();
+    if (!abrindo) return;
+    estado.ajustando = p.chave;
+    $("mapa").classList.add("ajustando");
+    $("ajuste-area").hidden = false;
+    $("ajuste-msg").textContent = "Clique no mapa no ponto exato da entrega (Esc cancela).";
+    $("ajuste-coord").focus();
+  };
+  const aplicarTexto = () => {
+    const c = coordenadasDoTexto($("ajuste-coord").value);
+    if (!c) {
+      $("ajuste-msg").textContent =
+        "Não entendi. Cole as coordenadas (ex.: -23.5505, -46.6333) ou o link completo do Google Maps (link curto não funciona).";
+      return;
+    }
+    aplicarPino(p.chave, c);
+  };
+  $("btn-ajuste-aplicar").onclick = aplicarTexto;
+  $("ajuste-coord").onkeydown = e => { if (e.key === "Enter") aplicarTexto(); };
+  const desfazer = $("btn-desajustar");
+  if (desfazer) desfazer.onclick = () => desfazerPino(p.chave);
 }
 
 /*  Prazo de entrega em palavras. O dia tem que ser calculado no fuso de
@@ -2226,13 +2365,16 @@ function desenharProblemas() {
   if (aprox.length) {
     partes.push(`<div class="aviso"><b>${aprox.length} pino(s) em local aproximado</b>
       Não foi possível achar o número exato; o pino caiu no bairro ou no centro da cidade.<br>
-      ${aprox.map(p => escapar(p.rua + " — " + (p.bairro || p.cep))).join("<br>")}</div>`);
+      ${aprox.map(p => `<a href="#" class="ajustar-pino" data-chave="${escapar(p.chave)}">${escapar(p.rua + " — " + (p.bairro || p.cep))}</a>`).join("<br>")}<br><span class="mini">Clique no endereço para ajustar o pino.</span></div>`);
   }
   if (falhas.length) {
     partes.push(`<div class="aviso"><b>${falhas.length} pedido(s) não lido(s)</b>
       ${falhas.map(f => escapar("#" + f.pedido + " — " + f.erro)).join("<br>")}</div>`);
   }
   $("problemas").innerHTML = partes.join("") || `<p class="mini">Nada pendente.</p>`;
+  $("problemas").querySelectorAll(".ajustar-pino").forEach(a => {
+    a.onclick = ev => { ev.preventDefault(); irPara(a.dataset.chave); };
+  });
 }
 
 function idadeEmTexto(iso) {
@@ -2840,7 +2982,7 @@ function paradasErp() {
 
 // redesenha tudo que depende das paradas SEM apagar as rotas montadas
 function atualizarParadasErp() {
-  estado.paradas = [...montarParadas(filtrarRegistros()), ...paradasExtras(), ...paradasErp()];
+  estado.paradas = todasParadas();
   religarRotas();
   desenharErp();
   desenharZonas();
@@ -2924,6 +3066,9 @@ function resumoDasContasErp() {
   const contas = Object.entries(estado.erp.contas || {});
   const avisos = [];
   for (const [nome, c] of contas) {
+    if (c.avisoFiltro) avisos.push(`${nome}: ${c.avisoFiltro}`);
+    // linha de conferencia: quantos pedidos, como foram lidos e quais situacoes o Tiny devolveu
+    if (c.ok !== false) avisos.push(`${nome}: ${c.total ?? 0} pedido(s) · lidos ${c.modo || "?"}${(c.situacoes || []).length ? " · situacao: " + c.situacoes.join(", ") : ""}`);
     if (c.ok === false) avisos.push(`${nome}: ${c.erro || "falhou"}${c.mantido ? " (mostrando o último que deu certo)" : ""}`);
     else if (c.truncado) avisos.push(`${nome}: janela maior que o limite de páginas, os mais antigos podem faltar`);
     else if (c.adiados) avisos.push(`${nome}: ${c.adiados} pedido(s) ficam para a próxima atualização`);
@@ -3030,7 +3175,7 @@ function desenharErp() {
 function aplicarRun(run) {
   estado.run = run;
   estado.registros = run?.registros || [];
-  estado.paradas = [...montarParadas(filtrarRegistros()), ...paradasExtras(), ...paradasErp()];
+  estado.paradas = todasParadas();
   desenharExtras();
   desenharErp();
   religarRotas();
@@ -3050,6 +3195,7 @@ async function iniciar() {
   estado.erpPontos = cfg.erp_pontos && typeof cfg.erp_pontos === "object" ? cfg.erp_pontos : {};
   estado.erpOcultos = Array.isArray(cfg.erp_ocultos) ? cfg.erp_ocultos : [];
   estado.erpMostrar = cfg.erp_mostrar !== false;
+  estado.pinosManuais = cfg.pinos_manuais && typeof cfg.pinos_manuais === "object" ? cfg.pinos_manuais : {};
   $("erp-mostrar").checked = estado.erpMostrar;
   estado.cores = cfg.cores_contas && typeof cfg.cores_contas === "object" ? cfg.cores_contas : {};
   if (cfg.partida) {

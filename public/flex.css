@@ -717,3 +717,12 @@ button.dobra span:last-child { margin-left: auto; color: var(--suave); }
 .erp-item .extra-corpo { flex: 1; min-width: 0; }
 .erp-item .extra-corpo b { overflow: hidden; text-overflow: ellipsis; }
 #erp-lista { max-height: 260px; overflow-y: auto; }
+
+/* ---- ajuste manual do pino ---- */
+#popup .ajuste { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+#popup #ajuste-area { width: 100%; display: flex; flex-wrap: wrap; gap: 6px; }
+#popup #ajuste-area[hidden] { display: none; }
+#popup #ajuste-coord { flex: 1; min-width: 160px; }
+#popup #ajuste-area .mini { width: 100%; margin: 0; }
+#mapa.ajustando { cursor: crosshair; }
+.ajustar-pino { color: inherit; text-decoration: underline dotted; }
