@@ -710,3 +710,10 @@ button.dobra span:last-child { margin-left: auto; color: var(--suave); }
 }
 .cal-resumo b { text-transform: capitalize; }
 .cal-resumo button { margin-left: auto; }
+
+/* ---- pedidos do ERP (Tiny) ---- */
+.erp-item { border-left: 3px solid #0f766e; }
+.erp-aviso { color: #b45309 !important; }
+.erp-item .extra-corpo { flex: 1; min-width: 0; }
+.erp-item .extra-corpo b { overflow: hidden; text-overflow: ellipsis; }
+#erp-lista { max-height: 260px; overflow-y: auto; }

@@ -70,6 +70,11 @@ const estado = {
   semSessao: false,
   ultimaLeitura: 0,
   extras: [],
+  erp: { pedidos: [], carregado: false, estado: "", contas: {} },
+  erpPontos: {},
+  erpOcultos: [],
+  erpMostrar: true,
+  erpStatus: "",
   cores: {},
   historico: null,
   hist: { lista: [], mes: null, dia: null },
@@ -116,6 +121,7 @@ function corDaConta(conta) {
   if (!conta) return "#6b7280";
   if (estado.cores[conta]) return estado.cores[conta];
   if (conta === "manual") return "#111827"; // parada extra
+  if (conta === "erp") return "#0f766e"; // pedido do ERP (Tiny)
   const i = contasConhecidas().indexOf(conta);
   return CORES_PADRAO[(i < 0 ? 0 : i) % CORES_PADRAO.length];
 }
@@ -207,8 +213,9 @@ function filtrarRegistros() {
 }
 
 function recalcular() {
-  estado.paradas = [...montarParadas(filtrarRegistros()), ...paradasExtras()];
+  estado.paradas = [...montarParadas(filtrarRegistros()), ...paradasExtras(), ...paradasErp()];
   desenharExtras();
+  desenharErp();
   estado.rotas = [];
   guardarRotas(); // o filtro mudou as paradas: as rotas antigas nao valem mais
   desenharResumoFiltro();
@@ -1200,6 +1207,7 @@ function paradaEnxuta(p) {
     lng: p.lng,
     aprox: !!p.aprox,
     extra: !!p.extra,
+    erp: !!p.erp,
     enderecoTexto: p.enderecoTexto || "",
     valorMax: p.valorMax || 0,
     valorTotal: p.valorTotal || 0,
@@ -1293,7 +1301,7 @@ function religarRotas() {
       const paradas = (r.paradas || [])
         // parada que sumiu da coleta ja foi despachada: sai da rota.
         // A que continua e trocada pela versao nova (dados atualizados).
-        .filter(p => atuais.has(p.chave) || p.extra)
+        .filter(p => atuais.has(p.chave) || (p.extra && !(p.erp && estado.erp.carregado)))
         .map(p => atuais.get(p.chave) || p);
       return { ...r, paradas, origem: estado.partida, km: kmTotal(paradas, estado.partida) };
     })
@@ -2097,7 +2105,17 @@ function buscar(termo) {
       .some(v => semAcento(v).includes(texto));
   }).slice(0, 10);
 
-  if (!achados.length) {
+  // pedidos do ERP (Tiny): mesmo criterio — numero, telefone, CEP, cliente, endereco
+  const achadosErp = (estado.erp.pedidos || []).filter(e => {
+    const a = e.endereco || {};
+    if (porDigitos) {
+      const campos = [e.numero, e.telefone, a.cep].map(v => String(v || "").replace(/[^0-9]/g, ""));
+      if (campos.some(v => v && v.includes(digitos))) return true;
+    }
+    return [e.cliente, a.rua, a.bairro, a.cidade, e.conta].some(v => semAcento(v).includes(texto));
+  }).slice(0, 10);
+
+  if (!achados.length && !achadosErp.length) {
     /*  Nao achar no painel nao quer dizer que o pedido nao exista: ele pode
         estar esperando a NF, nao ser Flex ou ser de uma conta desconectada.
         O botao pergunta a API e responde qual desses e o caso. */
@@ -2113,7 +2131,19 @@ function buscar(termo) {
   }
 
   const visiveis = new Set(estado.paradas.map(p => p.chave));
-  alvo.innerHTML = achados.map(r => {
+  const htmlErp = achadosErp.map(e => {
+    const a = e.endereco || {};
+    const oculto = (estado.erpOcultos || []).includes(e.chave);
+    const semPonto = !((estado.erpPontos || {})[e.chave] || {}).lat;
+    return `<button class="resultado${oculto || semPonto ? " escondido" : ""}" data-chave="${escapar(e.chave)}">
+      <b>#${escapar(e.numero)} — ${escapar(e.cliente || "")}</b>
+      <span>${escapar([a.rua, a.numero].filter(Boolean).join(", "))} · ${escapar(a.bairro || a.cidade || "")} · ERP ${escapar(e.conta)}
+      ${e.data_prevista ? "<br>previsto " + escapar(dataCurtaErp(e.data_prevista)) : ""}
+      ${oculto ? "<br>⚠ oculto da lista do ERP" : semPonto ? "<br>⚠ sem localização no mapa" : ""}</span>
+    </button>`;
+  }).join("");
+
+  alvo.innerHTML = htmlErp + achados.map(r => {
     const chave = chaveDaParada(r);
     const escondido = !visiveis.has(chave);
     return `<button class="resultado${escondido ? " escondido" : ""}" data-chave="${chave}" data-pedido="${r.pedido}">
@@ -2690,13 +2720,319 @@ async function definirPartida() {
 }
 
 /* =====================================================================
+   PEDIDOS DO ERP (Tiny)
+   Vendas diretas do Tiny entram sozinhas no mapa e numa lista na lateral
+   (cliente, data prevista, numero) — no lugar de colar a mensagem do ERP
+   uma a uma em "Parada extra". O backend le o Tiny (so leitura); aqui o
+   endereco e localizado com a MESMA conferencia da parada extra (CEP manda
+   na cidade) e o ponto fica guardado na config, para nao procurar de novo.
+   ===================================================================== */
+const erpVisiveis = () =>
+  (estado.erp.pedidos || []).filter((e) => !(estado.erpOcultos || []).includes(e.chave));
+
+const cepComTraco = (c) => String(c || "").replace(/^(\d{5})(\d{3})$/, "$1-$2");
+
+function partesErp(e) {
+  const a = e.endereco || {};
+  return {
+    rua: [a.rua, a.numero].filter(Boolean).join(", "),
+    bairro: a.bairro || "",
+    cidade: a.cidade || "",
+    uf: a.uf || "",
+    cep: cepComTraco(a.cep),
+    comp: a.complemento || "",
+  };
+}
+
+function textoEnderecoErp(e) {
+  const p = partesErp(e);
+  return [p.rua, p.bairro, p.cidade, p.uf, p.cep].filter(Boolean).join(", ");
+}
+
+// muda quando o endereco muda no Tiny: ai o ponto guardado deixa de valer
+const assinaturaErp = (e) => textoEnderecoErp(e);
+
+const dataCurtaErp = (iso) => {
+  const m = String(iso || "").match(/^\d{4}-(\d{2})-(\d{2})/);
+  return m ? `${m[2]}/${m[1]}` : "";
+};
+
+/*  "HORARIO: segunda a sexta das 9:00 as 18:00" costuma vir nas
+    observacoes do pedido; vale a mesma regra da parada extra (ultima hora
+    da janela). Sem horario, o prazo e o fim do dia previsto. */
+function prazoErp(e) {
+  const m = String(e.data_prevista || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return "";
+  const dia = `${m[3]}/${m[2]}/${m[1]}`;
+  const h = /hor[aá]rio\s*:?\s*([^\n]+)/i.exec(`${e.obs || ""}\n${e.obs_interna || ""}`);
+  return prazoDaColagem(dia, h ? h[1] : "");
+}
+
+function foneErp(e) {
+  let t = String(e.telefone || "").replace(/\D/g, "");
+  if (t.length > 11 && t.startsWith("55")) t = t.slice(2);
+  return t.length === 10 || t.length === 11 ? t : "";
+}
+
+/*  Mesma divisao dos pedidos do ML: a zona vem do servidor (bairro/cidade).
+    Capital com bairro fora da tabela vem "Sem zona": ai decide o rumo a
+    partir da Praca da Se, como o servidor faz quando tem coordenada. */
+function zonaDoErp(e, pt) {
+  if (e.zona && e.zona !== "Sem zona") return e.zona;
+  if (!pt || !Number.isFinite(pt.lat)) return "Sem zona";
+  const dLat = pt.lat - -23.5505;
+  const dLng = (pt.lng - -46.6333) * Math.cos((-23.5505 * Math.PI) / 180);
+  if (Math.hypot(dLat, dLng) * 111 < 3.5) return "Centro";
+  let ang = (Math.atan2(dLng, dLat) * 180) / Math.PI;
+  if (ang < 0) ang += 360;
+  if (ang >= 315 || ang < 45) return "Zona Norte";
+  if (ang < 135) return "Zona Leste";
+  if (ang < 225) return "Zona Sul";
+  return "Zona Oeste";
+}
+
+function paradasErp() {
+  if (estado.erpMostrar === false) return [];
+  return erpVisiveis()
+    .map((e) => {
+      const pt = (estado.erpPontos || {})[e.chave];
+      if (!pt || !Number.isFinite(pt.lat)) return null;
+      const a = e.endereco || {};
+      const tel = foneErp(e);
+      const frete = e.frete ? `Frete R$ ${Number(e.frete).toFixed(2).replace(".", ",")}` : "";
+      return {
+        chave: e.chave,
+        extra: true,
+        erp: true,
+        rua: [a.rua, a.numero].filter(Boolean).join(", "),
+        comp: a.complemento || "",
+        cep: cepComTraco(a.cep),
+        bairro: a.bairro || "",
+        cidade: a.cidade || "",
+        region: "",
+        zona: zonaDoErp(e, pt),
+        lat: pt.lat,
+        lng: pt.lng,
+        aprox: !!pt.aprox,
+        enderecoTexto: textoEnderecoErp(e),
+        valorTotal: e.valor || 0,
+        valorMax: e.valor || 0,
+        pedidos: [{
+          pedido: e.numero,
+          valor: e.valor || null,
+          nome: e.cliente,
+          quem: e.cliente,
+          user: "",
+          telefone: tel,
+          whatsapp: tel ? "55" + tel : "",
+          conta: "erp",
+          itens: [],
+          tipoEnvio: "ERP · " + (e.situacao || "Tiny"),
+          prazo_entrega: prazoErp(e),
+          pagamento: [e.pagamento, e.condicao].filter(Boolean).join(" · "),
+          comentario_entrega: [e.obs, frete].filter(Boolean).join(" · "),
+          nome_loja: e.conta || "",
+        }],
+      };
+    })
+    .filter(Boolean);
+}
+
+// redesenha tudo que depende das paradas SEM apagar as rotas montadas
+function atualizarParadasErp() {
+  estado.paradas = [...montarParadas(filtrarRegistros()), ...paradasExtras(), ...paradasErp()];
+  religarRotas();
+  desenharErp();
+  desenharZonas();
+  desenharProblemas();
+  if (!estado.rotas.length) desenharRotas();
+  render();
+}
+
+async function salvarErpConfig() {
+  // so guarda ponto de pedido que ainda esta na lista: a config nao incha
+  const vivos = new Set((estado.erp.pedidos || []).map((e) => e.chave));
+  const pontos = {};
+  for (const [k, v] of Object.entries(estado.erpPontos || {})) if (vivos.has(k)) pontos[k] = v;
+  estado.erpPontos = pontos;
+  const ocultos = (estado.erpOcultos || []).filter((k) => vivos.has(k) || !estado.erp.carregado);
+  estado.erpOcultos = ocultos;
+  await pegarJson("/api/flex/config", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      erp_pontos: pontos,
+      erp_ocultos: ocultos,
+      erp_mostrar: estado.erpMostrar !== false,
+    }),
+  });
+}
+
+let geocodandoErp = false;
+async function geocodificarErp(refazer = []) {
+  if (geocodandoErp) return;
+  geocodandoErp = true;
+  let mudou = false;
+  try {
+    for (const e of erpVisiveis()) {
+      const ass = assinaturaErp(e);
+      const atual = (estado.erpPontos || {})[e.chave];
+      if (atual && atual.ass === ass && !refazer.includes(e.chave)) continue;
+      if (!(e.endereco || {}).rua) continue;
+
+      estado.erpStatus = `localizando ${e.cliente || "#" + e.numero}...`;
+      desenharErp();
+      let achado = null;
+      try {
+        achado = (await localizarComConferencia(textoEnderecoErp(e), partesErp(e))).ponto;
+      } catch {
+        achado = null;
+      }
+      estado.erpPontos[e.chave] = achado
+        ? { lat: achado.lat, lng: achado.lng, aprox: !!achado.aprox, ass }
+        : { falhou: true, ass };
+      mudou = true;
+      atualizarParadasErp();
+    }
+  } finally {
+    geocodandoErp = false;
+    estado.erpStatus = "";
+    if (mudou) {
+      await salvarErpConfig();
+      desenharErp();
+    }
+  }
+}
+
+let timerErp = null;
+let tentativasErp = 0;
+async function carregarErp(forcar = false) {
+  clearTimeout(timerErp);
+  const r = await pegarJson("/api/flex/erp" + (forcar ? "?forcar=1" : ""));
+  if (!r) return;
+  estado.erp = { ...r, pedidos: Array.isArray(r.pedidos) ? r.pedidos : [], carregado: true };
+  atualizarParadasErp();
+  geocodificarErp();
+  if (r.estado === "atualizando" && tentativasErp++ < 60) {
+    timerErp = setTimeout(() => carregarErp(false), 8000);
+  } else {
+    tentativasErp = 0;
+  }
+}
+
+function resumoDasContasErp() {
+  const contas = Object.entries(estado.erp.contas || {});
+  const avisos = [];
+  for (const [nome, c] of contas) {
+    if (c.ok === false) avisos.push(`${nome}: ${c.erro || "falhou"}${c.mantido ? " (mostrando o último que deu certo)" : ""}`);
+    else if (c.truncado) avisos.push(`${nome}: janela maior que o limite de páginas, os mais antigos podem faltar`);
+    else if (c.adiados) avisos.push(`${nome}: ${c.adiados} pedido(s) ficam para a próxima atualização`);
+  }
+  return avisos;
+}
+
+function desenharErp() {
+  const lista = $("erp-lista");
+  if (!lista) return;
+  const e0 = estado.erp || {};
+  const visiveis = erpVisiveis();
+  const ocultos = (e0.pedidos || []).length - visiveis.length;
+
+  $("erp-total").textContent = e0.carregado ? `(${visiveis.length})` : "";
+
+  let info = "";
+  if (e0.estado === "nao_configurado") info = e0.mensagem || "Tiny não configurado.";
+  else if (!e0.carregado) info = "Carregando...";
+  else {
+    const quando = e0.gerado_em
+      ? new Date(e0.gerado_em).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })
+      : "";
+    info = [
+      e0.estado === "atualizando" ? "Atualizando o Tiny..." : quando ? `Tiny lido às ${quando}` : "Ainda não lido",
+      e0.janela_dias ? `últimos ${e0.janela_dias} dias` : "",
+      estado.erpStatus || "",
+    ].filter(Boolean).join(" · ");
+  }
+  const avisos = resumoDasContasErp();
+  $("erp-info").innerHTML = escapar(info) + avisos.map((a) => `<br><span class="erp-aviso">${escapar(a)}</span>`).join("");
+
+  const ordem = [...visiveis].sort(
+    (a, b) =>
+      String(a.data_prevista || "9999").localeCompare(String(b.data_prevista || "9999")) ||
+      String(a.numero).localeCompare(String(b.numero), "pt-BR", { numeric: true })
+  );
+
+  lista.innerHTML =
+    ordem
+      .map((e) => {
+        const pt = (estado.erpPontos || {})[e.chave];
+        const q = rotuloPrazo(prazoErp(e));
+        const a = e.endereco || {};
+        let aviso = "";
+        if (!a.rua) aviso = "sem endereço no Tiny";
+        else if (pt && pt.falhou) aviso = "não consegui localizar";
+        else if (!pt) aviso = "localizando...";
+        else if (pt.aprox) aviso = "localização aproximada";
+        const cidade = [a.bairro, a.cidade].filter(Boolean).join(" · ");
+        return `
+      <div class="extra-item erp-item" data-erp="${escapar(e.chave)}">
+        <div class="extra-corpo" ${pt && !pt.falhou ? `data-ir="${escapar(e.chave)}" title="Ver no mapa"` : ""}>
+          <b>${escapar(e.cliente || "(sem nome)")}</b>
+          <span>${e.data_prevista ? "Previsto " + dataCurtaErp(e.data_prevista) + " · " : ""}#${escapar(e.numero)}
+            ${q.texto ? `<span class="etiqueta ${q.classe}">${escapar(q.texto)}</span>` : ""}</span>
+          <span>${escapar([a.rua && [a.rua, a.numero].filter(Boolean).join(", "), cidade].filter(Boolean).join(" — "))}</span>
+          ${aviso ? `<span class="erp-aviso">${escapar(aviso)}${pt && pt.falhou ? ` <a href="#" data-erp-tentar="${escapar(e.chave)}">tentar de novo</a>` : ""}</span>` : ""}
+        </div>
+        <button class="mini-btn" data-erp-ocultar="${escapar(e.chave)}" title="Não mostrar este pedido">&times;</button>
+      </div>`;
+      })
+      .join("") +
+    (ocultos > 0
+      ? `<p class="mini"><a href="#" id="erp-restaurar">mostrar os ${ocultos} oculto(s) de volta</a></p>`
+      : "") +
+    (e0.carregado && !ordem.length && e0.estado !== "nao_configurado"
+      ? `<p class="mini">Nenhum pedido do ERP a entregar nesta janela.</p>`
+      : "");
+
+  lista.querySelectorAll("[data-ir]").forEach((d) => {
+    d.onclick = () => irPara(d.dataset.ir);
+  });
+  lista.querySelectorAll("[data-erp-ocultar]").forEach((b) => {
+    b.onclick = async () => {
+      const k = b.dataset.erpOcultar;
+      estado.erpOcultos = [...new Set([...(estado.erpOcultos || []), k])];
+      estado.manual.chaves = estado.manual.chaves.filter((c) => c !== k);
+      await salvarErpConfig();
+      recalcular();
+    };
+  });
+  lista.querySelectorAll("[data-erp-tentar]").forEach((a) => {
+    a.onclick = (ev) => {
+      ev.preventDefault();
+      geocodificarErp([a.dataset.erpTentar]);
+    };
+  });
+  const rest = $("erp-restaurar");
+  if (rest) {
+    rest.onclick = async (ev) => {
+      ev.preventDefault();
+      estado.erpOcultos = [];
+      await salvarErpConfig();
+      recalcular();
+      geocodificarErp();
+    };
+  }
+}
+
+/* =====================================================================
    CICLO DE VIDA
    ===================================================================== */
 function aplicarRun(run) {
   estado.run = run;
   estado.registros = run?.registros || [];
-  estado.paradas = [...montarParadas(filtrarRegistros()), ...paradasExtras()];
+  estado.paradas = [...montarParadas(filtrarRegistros()), ...paradasExtras(), ...paradasErp()];
   desenharExtras();
+  desenharErp();
   religarRotas();
   desenharStatus();
   desenharResumoFiltro();
@@ -2711,6 +3047,10 @@ async function iniciar() {
 
   const cfg = (await pegarJson("/api/flex/config")) || {};
   estado.extras = Array.isArray(cfg.paradas_extras) ? cfg.paradas_extras : [];
+  estado.erpPontos = cfg.erp_pontos && typeof cfg.erp_pontos === "object" ? cfg.erp_pontos : {};
+  estado.erpOcultos = Array.isArray(cfg.erp_ocultos) ? cfg.erp_ocultos : [];
+  estado.erpMostrar = cfg.erp_mostrar !== false;
+  $("erp-mostrar").checked = estado.erpMostrar;
   estado.cores = cfg.cores_contas && typeof cfg.cores_contas === "object" ? cfg.cores_contas : {};
   if (cfg.partida) {
     estado.partida = cfg.partida;
@@ -2720,6 +3060,7 @@ async function iniciar() {
 
   await atualizar(true);
   carregarHistorico(); // calendario na tela sem precisar de clique
+  carregarErp(); // pedidos do ERP (Tiny): o servidor decide se precisa reler
   restaurarRotas(cfg.rotas_abertas);
   desenharRotas();
   render();
@@ -2747,6 +3088,7 @@ async function iniciar() {
     if (rodando ? desdeALeitura > 2000 : desdeALeitura > 60000) atualizar(false);
     else if (!rodando) desenharStatus(); // mantem o "atualizado ha X" correndo
   }, 2000);
+  setInterval(() => { if (!estado.semSessao && !document.hidden) carregarErp(); }, 5 * 60000);
 }
 
 /*  Enquanto a coleta roda no servidor, a tela se atualiza sozinha a cada
@@ -2837,6 +3179,12 @@ $("btn-json").onclick = async () => {
 };
 $("btn-partida").onclick = definirPartida;
 $("btn-extra").onclick = adicionarExtra;
+$("btn-erp").onclick = () => { tentativasErp = 0; carregarErp(true); };
+$("erp-mostrar").onchange = async () => {
+  estado.erpMostrar = $("erp-mostrar").checked;
+  await salvarErpConfig();
+  recalcular();
+};
 $("extra-texto").onkeydown = e => { if (e.key === "Enter") adicionarExtra(); };
 $("valor-min").onchange = recalcular;
 $("so-flex").onchange = recalcular;
