@@ -10,7 +10,7 @@
 // e dividido com bipagem, separacao e recompra, entao:
 //   - o espaco entre chamadas e o da embalagem (mesmo mapa por token);
 //   - NAO ha timer: so atualiza quando alguem abre a tela e o dado tem mais
-//     de ERP_TTL_MIN minutos (padrao 15) — e so no horario comercial;
+//     de ERP_TTL_MIN minutos (padrao 5) — e so no horario comercial;
 //   - "bloqueada/excedido" -> a conta pausa 15 min e guarda o que ja tinha;
 //   - o detalhe (endereco) de cada pedido e lido uma vez e guardado.
 //
@@ -22,7 +22,7 @@
 //   ERP_CONTAS=...             so estas contas Tiny, parte do nome (padrao: comercio; vazio = todas)
 //   ERP_MAX_PAGINAS=25         teto de paginas da pesquisa por conta
 //   ERP_MAX_DETALHES=60        teto de pedidos abertos por atualizacao
-//   ERP_TTL_MIN=15
+//   ERP_TTL_MIN=5              minutos entre leituras do Tiny (a leitura por situacao custa ~1-2 chamadas)
 
 const db = require("../db");
 const { classificarZona } = require("./zonas");
@@ -57,7 +57,7 @@ function configuracao() {
     contas: lista(process.env.ERP_CONTAS, "comercio"),
     maxPaginas: Number(process.env.ERP_MAX_PAGINAS) || 25,
     maxDetalhes: Number(process.env.ERP_MAX_DETALHES) || 60,
-    ttlMs: Math.max(2, Number(process.env.ERP_TTL_MIN) || 15) * 60_000,
+    ttlMs: Math.max(2, Number(process.env.ERP_TTL_MIN) || 5) * 60_000,
   };
 }
 
