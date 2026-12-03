@@ -17,9 +17,9 @@
 // Configuracao (tudo opcional):
 //   ERP_DIAS=5                 janela de leitura, em dias corridos
 //   ERP_SITUACOES=...          lista separada por virgula (padrao: so "em aberto")
-//   ERP_MARCADORES=...         so pedidos com ALGUM destes marcadores (nome ou id)
+//   ERP_MARCADORES=...         so pedidos com ALGUM destes marcadores, nome ou id (padrao: VENDAS ERP / 181672; vazio = sem filtro)
 //   ERP_EXCLUIR_MARCADORES=... fora quem tiver algum destes (padrao: pickup, melhor envio)
-//   ERP_CONTAS=...             so estas contas Tiny (parte do nome)
+//   ERP_CONTAS=...             so estas contas Tiny, parte do nome (padrao: comercio; vazio = todas)
 //   ERP_MAX_PAGINAS=25         teto de paginas da pesquisa por conta
 //   ERP_MAX_DETALHES=60        teto de pedidos abertos por atualizacao
 //   ERP_TTL_MIN=15
@@ -50,9 +50,11 @@ function configuracao() {
     dias: Math.min(Number(process.env.ERP_DIAS) || 5, 30),
     diasSituacao: Math.min(Number(process.env.ERP_DIAS_SITUACAO) || 30, 90),
     situacoes: lista(process.env.ERP_SITUACOES, "em aberto"),
-    marcadores: lista(process.env.ERP_MARCADORES, ""),
+    // padrao do usuario: so a conta Comercio e so o marcador "VENDAS ERP" (id 181672);
+    // a variavel vazia (ERP_MARCADORES=) desliga o filtro
+    marcadores: lista(process.env.ERP_MARCADORES, "vendas erp,181672"),
     excluir: lista(process.env.ERP_EXCLUIR_MARCADORES, "pickup,melhor envio"),
-    contas: lista(process.env.ERP_CONTAS, ""),
+    contas: lista(process.env.ERP_CONTAS, "comercio"),
     maxPaginas: Number(process.env.ERP_MAX_PAGINAS) || 25,
     maxDetalhes: Number(process.env.ERP_MAX_DETALHES) || 60,
     ttlMs: Math.max(2, Number(process.env.ERP_TTL_MIN) || 15) * 60_000,
@@ -300,7 +302,9 @@ async function lerContaTiny(c, cfg, anterior, relatorio) {
   const antes = new Map((anterior?.pedidos || []).map((p) => [p.chave, p]));
   const resultado = [];
   const ignorados = {}; // chave -> assinatura: aberto e descartado (ex.: Pickup), nao reabre
-  const ignAntes = anterior?.ignorados || {};
+  const regra = JSON.stringify([cfg.marcadores, cfg.excluir]);
+  const ignAntes = anterior?.regra === regra ? anterior?.ignorados || {} : {};
+  let viuMarcadores = false;
   let abertos = 0;
   for (const lido of candidatos) {
     const chave = `erp:${c.nome}:${lido.id}`;
@@ -333,6 +337,7 @@ async function lerContaTiny(c, cfg, anterior, relatorio) {
     }
     // marcadores: filtro por nome ou id, sobre o detalhe
     const ms = item._marcadores || [];
+    if (ms.length) viuMarcadores = true;
     if (
       (cfg.marcadores.length && !combina(ms, cfg.marcadores)) ||
       (cfg.excluir.length && combina(ms, cfg.excluir))
@@ -342,7 +347,12 @@ async function lerContaTiny(c, cfg, anterior, relatorio) {
     }
     resultado.push(item);
   }
-  return { itens: resultado, ignorados };
+  if (cfg.marcadores.length && candidatos.length && !resultado.length && !viuMarcadores) {
+    // nenhum detalhe trouxe marcador: o filtro nao tem como funcionar
+    relatorio.avisoMarcador = "o Tiny nao devolveu marcadores nos pedidos abertos; confira com /api/flex/erp/diagnostico";
+  }
+  relatorio.regra = regra;
+  return { itens: resultado, ignorados, regra };
 }
 
 async function atualizar() {
@@ -361,12 +371,14 @@ async function atualizar() {
       janela_dias: cfg.dias,
       pedidos: [],
       ignorados: {},
+      regras: {},
       contas: {},
     };
     for (const c of contas) {
       const antes = {
         pedidos: (anterior.pedidos || []).filter((p) => p.conta === c.nome),
         ignorados: (anterior.ignorados || {})[c.nome] || {},
+        regra: (anterior.regras || {})[c.nome],
       };
       const relatorio = { chamadas: 0, lidos: 0 };
       try {
@@ -374,7 +386,8 @@ async function atualizar() {
           const ate = new Date(pausadoAte.get(c.nome)).toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: "2-digit", minute: "2-digit" });
           throw new Error(`pausado até ${ate} — o Tiny respondeu: ${motivoPausa.get(c.nome) || "limite"}`);
         }
-        const { itens, ignorados } = await lerContaTiny(c, cfg, antes, relatorio);
+        const { itens, ignorados, regra } = await lerContaTiny(c, cfg, antes, relatorio);
+        novo.regras[c.nome] = regra;
         novo.pedidos.push(...itens);
         novo.ignorados[c.nome] = ignorados;
         novo.contas[c.nome] = { ok: true, ...relatorio, total: itens.length };
@@ -382,6 +395,7 @@ async function atualizar() {
         // conta com problema: mantem o que ja tinha (nao some do mapa)
         novo.pedidos.push(...antes.pedidos);
         novo.ignorados[c.nome] = antes.ignorados;
+        novo.regras[c.nome] = antes.regra;
         novo.contas[c.nome] = {
           ok: false,
           ...relatorio,
