@@ -16,7 +16,7 @@
 //
 // Configuracao (tudo opcional):
 //   ERP_DIAS=5                 janela de leitura, em dias corridos
-//   ERP_SITUACOES=...          lista separada por virgula (padrao acima)
+//   ERP_SITUACOES=...          lista separada por virgula (padrao: so "em aberto")
 //   ERP_MARCADORES=...         so pedidos com ALGUM destes marcadores (nome ou id)
 //   ERP_EXCLUIR_MARCADORES=... fora quem tiver algum destes (padrao: pickup, melhor envio)
 //   ERP_CONTAS=...             so estas contas Tiny (parte do nome)
@@ -49,7 +49,7 @@ function configuracao() {
   return {
     dias: Math.min(Number(process.env.ERP_DIAS) || 5, 30),
     diasSituacao: Math.min(Number(process.env.ERP_DIAS_SITUACAO) || 30, 90),
-    situacoes: lista(process.env.ERP_SITUACOES, "em aberto,aprovado,preparando envio,faturado,pronto para envio"),
+    situacoes: lista(process.env.ERP_SITUACOES, "em aberto"),
     marcadores: lista(process.env.ERP_MARCADORES, ""),
     excluir: lista(process.env.ERP_EXCLUIR_MARCADORES, "pickup,melhor envio"),
     contas: lista(process.env.ERP_CONTAS, ""),
@@ -204,6 +204,8 @@ async function paginasDaPesquisa(c, params, cfg, relatorio, aoItem) {
     sublinhado). Tenta as grafias provaveis; so confia numa grafia se TODAS
     as linhas voltarem com a situacao pedida (filtro ignorado traz de tudo).
     Devolve null para cair no plano B. */
+const SITUACOES_FORA = ["cancelado", "entregue", "enviado", "nao entregue", "dados incompletos"];
+
 function grafiasDaSituacao(sit) {
   const especial = { "em aberto": "aberto", "pronto para envio": "pronto_envio" };
   const base = especial[sit] || sit.replace(/ /g, "_");
@@ -218,6 +220,7 @@ async function candidatosPorSituacao(c, cfg, relatorio) {
   };
   const lembradas = grafiaDaSituacao.get(c.nome) || {};
   const todos = [];
+  const idsVistos = new Set(); // mesmo pedido em duas situacoes = filtro ignorado
   for (const sit of cfg.situacoes) {
     const tentativas = lembradas[sit] ? [lembradas[sit]] : grafiasDaSituacao(sit);
     let resolvido = false;
@@ -225,12 +228,18 @@ async function candidatosPorSituacao(c, cfg, relatorio) {
     for (const grafia of tentativas) {
       const achados = [];
       let ruim = false;
+      const vistas = new Set();
       let vazio = false;
       try {
         ({ vazio } = await paginasDaPesquisa(c, { ...params, situacao: grafia }, cfg, relatorio, (p) => {
-          if (semAcento(p.situacao) !== sit) ruim = true;
+          vistas.add(texto(p.situacao));
           achados.push(p);
         }));
+        if (vistas.size > 1) ruim = true; // varias situacoes = o Tiny ignorou o filtro
+        // situacao que nunca e entrega pendente: se veio, o filtro nao funcionou
+        if ([...vistas].some((s) => SITUACOES_FORA.includes(semAcento(s)))) ruim = true;
+        if (achados.some((p) => idsVistos.has(String(p.id)))) ruim = true;
+        for (const s of vistas) relatorio.situacoes = [...new Set([...(relatorio.situacoes || []), s])];
       } catch (err) {
         if (!err.naoELimite) throw err; // cota: sobe e pausa
         continue; // grafia recusada: tenta a proxima
@@ -243,6 +252,7 @@ async function candidatosPorSituacao(c, cfg, relatorio) {
         continue;
       }
       lembradas[sit] = grafia;
+      achados.forEach((p) => idsVistos.add(String(p.id)));
       todos.push(...achados);
       resolvido = true;
       break;
@@ -272,12 +282,14 @@ async function lerContaTiny(c, cfg, anterior, relatorio) {
     ? await candidatosPorSituacao(c, cfg, relatorio)
     : null;
   if (porSituacao) {
-    candidatos.push(...porSituacao.filter(aceita));
+    // o proprio filtro ja garantiu a situacao: so tira marketplace
+    candidatos.push(...porSituacao.filter((p) => !texto(p.numero_ecommerce)));
     relatorio.modo = "por situacao";
   } else {
     relatorio.modo = "por data";
     const params = { dataInicial: dataBR(Date.now() - cfg.dias * 86400000), dataFinal: dataBR(Date.now()) };
     const { paginas } = await paginasDaPesquisa(c, params, cfg, relatorio, (p) => {
+      if (p.situacao) relatorio.situacoes = [...new Set([...(relatorio.situacoes || []), texto(p.situacao)])];
       if (aceita(p)) candidatos.push(p);
     });
     if (paginas > cfg.maxPaginas) relatorio.truncado = true;
