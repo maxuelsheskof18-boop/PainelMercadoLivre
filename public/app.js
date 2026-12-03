@@ -977,7 +977,7 @@ function renderClaimThreadInfo(claim) {
 
   replyAttachBtn.classList.remove("hidden");
   replyAttachBtn.title = "Anexar arquivo (JPG, PNG, PDF ou TXT, até 5MB)";
-  replyAttachmentInput.value = "";
+  replyAttachmentInput.value = ""; replyAnexo = null;
   replyAttachmentNameEl.classList.add("hidden");
 }
 
@@ -1215,7 +1215,7 @@ function renderQuestionThreadInfo(question) {
   // Sem anexo em resposta de pergunta (a API do Mercado Livre nao documenta
   // suporte a isso, diferente de mensagens/reclamacoes).
   replyAttachBtn.classList.add("hidden");
-  replyAttachmentInput.value = "";
+  replyAttachmentInput.value = ""; replyAnexo = null;
   replyAttachmentNameEl.classList.add("hidden");
 
   // Reaproveita o card de "pedido" pra mostrar o anuncio que a pergunta e
@@ -1440,9 +1440,23 @@ claimResolveBtn.addEventListener("click", async () => {
 });
 
 replyAttachBtn.addEventListener("click", () => replyAttachmentInput.click());
-replyAttachmentInput.addEventListener("change", () => {
+// O Chrome recusa o envio (net::ERR_UPLOAD_FILE_CHANGED) se o arquivo escolhido
+// mudar ou sumir do disco depois da escolha (print sobrescrito, pasta
+// sincronizada...). Por isso o anexo e copiado para a memoria ao escolher e e
+// ESSA copia que vai no envio.
+let replyAnexo = null;
+replyAttachmentInput.addEventListener("change", async () => {
   const f = replyAttachmentInput.files[0];
+  replyAnexo = null;
   if (f) {
+    try {
+      replyAnexo = new File([await f.arrayBuffer()], f.name, { type: f.type, lastModified: f.lastModified });
+    } catch {
+      replyAttachmentInput.value = ""; replyAnexo = null;
+      replyAttachmentNameEl.classList.add("hidden");
+      alert("Não deu para ler esse arquivo. Salve uma cópia dele em outra pasta e anexe de novo.");
+      return;
+    }
     replyAttachmentNameEl.textContent = `📎 ${f.name} (${Math.ceil(f.size / 1024)} KB)`;
     replyAttachmentNameEl.classList.remove("hidden");
   } else {
@@ -1465,8 +1479,8 @@ async function submitClaimReply() {
     const formData = new FormData();
     formData.set("text", text);
     formData.set("operatorName", getOperatorName());
-    if (replyAttachmentInput.files[0]) {
-      formData.set("file", replyAttachmentInput.files[0]);
+    if (replyAnexo) {
+      formData.set("file", replyAnexo);
     }
     const res = await fetch(`/api/claims/${encodeURIComponent(claimId)}/reply`, {
       method: "POST",
@@ -1481,7 +1495,7 @@ async function submitClaimReply() {
     }
     replyText.value = "";
     updateReplyCharCounter();
-    replyAttachmentInput.value = "";
+    replyAttachmentInput.value = ""; replyAnexo = null;
     replyAttachmentNameEl.classList.add("hidden");
     if (claimId === state.selectedClaimId) {
       await loadClaimMessages(claimId);
@@ -1708,7 +1722,7 @@ function renderThreadInfo(conv) {
   // a selecao anterior ao trocar de conversa.
   replyAttachBtn.classList.remove("hidden");
   replyAttachBtn.title = "Anexar arquivo (JPG, PNG, PDF ou TXT, até 25MB)";
-  replyAttachmentInput.value = "";
+  replyAttachmentInput.value = ""; replyAnexo = null;
   replyAttachmentNameEl.classList.add("hidden");
 
   if (conv.product_title || conv.order_id) {
@@ -2325,8 +2339,8 @@ replyForm.addEventListener("submit", async (e) => {
     const formData = new FormData();
     formData.set("text", text);
     formData.set("operatorName", getOperatorName());
-    if (replyAttachmentInput.files[0]) {
-      formData.set("file", replyAttachmentInput.files[0]);
+    if (replyAnexo) {
+      formData.set("file", replyAnexo);
     }
     const res = await fetch(`/api/conversations/${encodeURIComponent(packId)}/reply`, {
       method: "POST",
@@ -2358,7 +2372,7 @@ replyForm.addEventListener("submit", async (e) => {
     }
     replyText.value = "";
     updateReplyCharCounter();
-    replyAttachmentInput.value = "";
+    replyAttachmentInput.value = ""; replyAnexo = null;
     replyAttachmentNameEl.classList.add("hidden");
     // Continua na mesma conversa (igual um chat de verdade), so atualizando
     // as mensagens e a lista ao lado — nao fecha nem volta pra tela inicial.
@@ -2366,6 +2380,9 @@ replyForm.addEventListener("submit", async (e) => {
       await loadThreadMessages(packId);
     }
     await Promise.all([loadConversations(), loadPendingCount()]);
+  } catch (err) {
+    // Falha de rede/navegador (ex.: anexo que sumiu do disco): nao deixa o botao morto e avisa.
+    alert("Não deu para enviar a mensagem: " + (err?.message || "falha de conexão") + " — sua mensagem continua escrita. Se tinha anexo, anexe o arquivo de novo e tente outra vez.");
   } finally {
     btn.disabled = false;
   }
