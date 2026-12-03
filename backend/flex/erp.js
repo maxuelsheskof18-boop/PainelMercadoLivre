@@ -48,7 +48,8 @@ const lista = (valor, padrao) =>
 function configuracao() {
   return {
     dias: Math.min(Number(process.env.ERP_DIAS) || 5, 30),
-    situacoes: lista(process.env.ERP_SITUACOES, "aprovado,preparando envio,faturado,pronto para envio"),
+    diasSituacao: Math.min(Number(process.env.ERP_DIAS_SITUACAO) || 30, 90),
+    situacoes: lista(process.env.ERP_SITUACOES, "em aberto,aprovado,preparando envio,faturado,pronto para envio"),
     marcadores: lista(process.env.ERP_MARCADORES, ""),
     excluir: lista(process.env.ERP_EXCLUIR_MARCADORES, "pickup,melhor envio"),
     contas: lista(process.env.ERP_CONTAS, ""),
@@ -158,6 +159,8 @@ function resumir(conta, lido, detalhe) {
 
 /* ---------------- atualizacao ---------------- */
 const pausadoAte = new Map(); // nome da conta -> ms
+const filtroDeSituacao = new Map(); // conta -> false quando o Tiny nao aceitou o filtro
+const grafiaDaSituacao = new Map(); // conta -> { situacao: grafia que funcionou }
 const motivoPausa = new Map(); // nome da conta -> mensagem ORIGINAL do Tiny
 let rodando = false;
 let ultimoErro = "";
@@ -165,39 +168,120 @@ let ultimoErro = "";
 // so o que o Tiny diz de cota/bloqueio; "limite" sozinho pegava erro de outra natureza
 const limiteDaApi = (msg) => /bloquead|excedid|muitas requisi|limite de (acesso|requisi|chamada)/i.test(msg || "");
 
-async function lerContaTiny(c, cfg, anterior, relatorio) {
-  const hoje = Date.now();
-  const params = {
-    dataInicial: dataBR(hoje - cfg.dias * 86400000),
-    dataFinal: dataBR(hoje),
-  };
-
-  // 1. pesquisa: todas as paginas da janela (so lista; sem detalhe)
-  const candidatos = [];
+/*  Le as paginas de uma pesquisa e chama aoItem(pedido) em cada linha.
+    Devolve { paginas, vazio }. Erro de cota vira excecao com a mensagem
+    ORIGINAL do Tiny e pausa a conta. */
+async function paginasDaPesquisa(c, params, cfg, relatorio, aoItem) {
   let paginas = 1;
+  let vazio = false;
   for (let pagina = 1; pagina <= Math.min(paginas, cfg.maxPaginas); pagina++) {
     const r = await chamar(c.token, "pedidos.pesquisa.php", { ...params, pagina: String(pagina) });
     relatorio.chamadas++;
     if (r.status !== "OK") {
       const msg = textoErros(r);
-      if (/n[aã]o retornou registros|nenhum registro/i.test(msg)) break;
+      if (/n[aã]o retornou registros|nenhum registro/i.test(msg)) {
+        vazio = pagina === 1;
+        break;
+      }
       if (limiteDaApi(msg)) {
         pausadoAte.set(c.nome, Date.now() + PAUSA_LIMITE_MS);
         motivoPausa.set(c.nome, msg);
         throw new Error(`limite da API do Tiny — pausado 15 min (${msg})`);
       }
-      throw new Error(msg || `status ${r.status}`);
+      throw Object.assign(new Error(msg || `status ${r.status}`), { naoELimite: true });
     }
     paginas = Number(r.numero_paginas) || 1;
     for (const item of r.pedidos || []) {
-      const p = item.pedido || item;
       relatorio.lidos++;
-      if (texto(p.numero_ecommerce)) continue; // marketplace: vem pela API deles
-      if (!cfg.situacoes.includes(semAcento(p.situacao))) continue;
-      candidatos.push(p);
+      aoItem(item.pedido || item);
     }
   }
-  if (paginas > cfg.maxPaginas) relatorio.truncado = true;
+  return { paginas, vazio };
+}
+
+/*  O Tiny aceita o filtro "situacao" na pesquisa, mas nao tenho como
+    garantir o texto exato que ele quer (rotulo da tela ou codigo com
+    sublinhado). Tenta as grafias provaveis; so confia numa grafia se TODAS
+    as linhas voltarem com a situacao pedida (filtro ignorado traz de tudo).
+    Devolve null para cair no plano B. */
+function grafiasDaSituacao(sit) {
+  const especial = { "em aberto": "aberto", "pronto para envio": "pronto_envio" };
+  const base = especial[sit] || sit.replace(/ /g, "_");
+  const titulo = sit.charAt(0).toUpperCase() + sit.slice(1);
+  return [...new Set([base, titulo, sit.replace(/ /g, "_")])];
+}
+
+async function candidatosPorSituacao(c, cfg, relatorio) {
+  const params = {
+    dataInicial: dataBR(Date.now() - cfg.diasSituacao * 86400000),
+    dataFinal: dataBR(Date.now()),
+  };
+  const lembradas = grafiaDaSituacao.get(c.nome) || {};
+  const todos = [];
+  for (const sit of cfg.situacoes) {
+    const tentativas = lembradas[sit] ? [lembradas[sit]] : grafiasDaSituacao(sit);
+    let resolvido = false;
+    let vazioAceito = ""; // grafia que o Tiny aceitou mas sem nenhum pedido
+    for (const grafia of tentativas) {
+      const achados = [];
+      let ruim = false;
+      let vazio = false;
+      try {
+        ({ vazio } = await paginasDaPesquisa(c, { ...params, situacao: grafia }, cfg, relatorio, (p) => {
+          if (semAcento(p.situacao) !== sit) ruim = true;
+          achados.push(p);
+        }));
+      } catch (err) {
+        if (!err.naoELimite) throw err; // cota: sobe e pausa
+        continue; // grafia recusada: tenta a proxima
+      }
+      if (ruim) continue; // filtro ignorado ou outra situacao: nao confia
+      if (vazio) {
+        // sem registros: pode ser "nao ha pedido" ou grafia que o Tiny nao conhece;
+        // tenta as outras e, se nenhuma trouxer pedido, aceita o vazio
+        vazioAceito = vazioAceito || grafia;
+        continue;
+      }
+      lembradas[sit] = grafia;
+      todos.push(...achados);
+      resolvido = true;
+      break;
+    }
+    if (!resolvido && vazioAceito) {
+      lembradas[sit] = vazioAceito;
+      resolvido = true;
+    }
+    if (!resolvido) {
+      filtroDeSituacao.set(c.nome, false); // plano B daqui para frente
+      relatorio.avisoFiltro = `o Tiny nao aceitou o filtro de situacao "${sit}"; lendo por data`;
+      return null;
+    }
+  }
+  grafiaDaSituacao.set(c.nome, lembradas);
+  return todos;
+}
+
+async function lerContaTiny(c, cfg, anterior, relatorio) {
+  // 1. pesquisa (so lista; sem detalhe). Preferencia: UMA consulta por situacao,
+  //    que devolve so as dezenas de pedidos que interessam (e alcanca "em aberto"
+  //    antigo, ate ERP_DIAS_SITUACAO dias). Se o Tiny nao aceitar o filtro,
+  //    plano B: varrer a janela curta por data e filtrar aqui.
+  const candidatos = [];
+  const aceita = (p) => !texto(p.numero_ecommerce) && cfg.situacoes.includes(semAcento(p.situacao));
+  const porSituacao = filtroDeSituacao.get(c.nome) !== false
+    ? await candidatosPorSituacao(c, cfg, relatorio)
+    : null;
+  if (porSituacao) {
+    candidatos.push(...porSituacao.filter(aceita));
+    relatorio.modo = "por situacao";
+  } else {
+    relatorio.modo = "por data";
+    const params = { dataInicial: dataBR(Date.now() - cfg.dias * 86400000), dataFinal: dataBR(Date.now()) };
+    const { paginas } = await paginasDaPesquisa(c, params, cfg, relatorio, (p) => {
+      if (aceita(p)) candidatos.push(p);
+    });
+    if (paginas > cfg.maxPaginas) relatorio.truncado = true;
+  }
   relatorio.candidatos = candidatos.length;
 
   // 2. detalhe (endereco etc.): so do que e novo ou mudou
