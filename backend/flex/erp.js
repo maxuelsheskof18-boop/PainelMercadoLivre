@@ -158,10 +158,12 @@ function resumir(conta, lido, detalhe) {
 
 /* ---------------- atualizacao ---------------- */
 const pausadoAte = new Map(); // nome da conta -> ms
+const motivoPausa = new Map(); // nome da conta -> mensagem ORIGINAL do Tiny
 let rodando = false;
 let ultimoErro = "";
 
-const limiteDaApi = (msg) => /bloquead|excedid|limite|muitas requisi/i.test(msg || "");
+// so o que o Tiny diz de cota/bloqueio; "limite" sozinho pegava erro de outra natureza
+const limiteDaApi = (msg) => /bloquead|excedid|muitas requisi|limite de (acesso|requisi|chamada)/i.test(msg || "");
 
 async function lerContaTiny(c, cfg, anterior, relatorio) {
   const hoje = Date.now();
@@ -181,6 +183,7 @@ async function lerContaTiny(c, cfg, anterior, relatorio) {
       if (/n[aã]o retornou registros|nenhum registro/i.test(msg)) break;
       if (limiteDaApi(msg)) {
         pausadoAte.set(c.nome, Date.now() + PAUSA_LIMITE_MS);
+        motivoPausa.set(c.nome, msg);
         throw new Error(`limite da API do Tiny — pausado 15 min (${msg})`);
       }
       throw new Error(msg || `status ${r.status}`);
@@ -224,6 +227,7 @@ async function lerContaTiny(c, cfg, anterior, relatorio) {
         const msg = textoErros(r);
         if (limiteDaApi(msg)) {
           pausadoAte.set(c.nome, Date.now() + PAUSA_LIMITE_MS);
+          motivoPausa.set(c.nome, msg);
           throw new Error(`limite da API do Tiny — pausado 15 min (${msg})`);
         }
         relatorio.falhas = (relatorio.falhas || 0) + 1;
@@ -271,7 +275,8 @@ async function atualizar() {
       const relatorio = { chamadas: 0, lidos: 0 };
       try {
         if ((pausadoAte.get(c.nome) || 0) > Date.now()) {
-          throw new Error("pausado por limite da API do Tiny");
+          const ate = new Date(pausadoAte.get(c.nome)).toLocaleTimeString("pt-BR", { timeZone: "America/Sao_Paulo", hour: "2-digit", minute: "2-digit" });
+          throw new Error(`pausado até ${ate} — o Tiny respondeu: ${motivoPausa.get(c.nome) || "limite"}`);
         }
         const { itens, ignorados } = await lerContaTiny(c, cfg, antes, relatorio);
         novo.pedidos.push(...itens);
